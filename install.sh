@@ -1769,6 +1769,7 @@ ask_azure_tls_key_vault() {
 
 ask_azure_tls_file() {
   local cert="" key="" pass=""
+  info "Only have the certificate or key as text (from an email or a portal)? Paste each into its own file first, e.g. nano ~/ekai-cert.pem, then give those paths." >/dev/tty
   while :; do
     ask_required cert "Certificate file (.pem/.crt, or .pfx/.p12)"
     cert="${cert/#\~/$HOME}"
