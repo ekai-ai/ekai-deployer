@@ -1040,9 +1040,9 @@ detect_partial_deploy() {
   shopt -u nullglob
   [ -n "$candidate" ] || return 0
 
+  # <env>.tfvars or <env>.tfvars.json: drop the optional .json, then .tfvars.
   local env_name
-  env_name=$(basename "$candidate" .json)
-  env_name=$(basename "$env_name" .tfvars)
+  env_name=$(basename "${candidate%.json}" .tfvars)
 
   local artifact_file="${deploy_dir}/.self-deploy/${env_name}${artifact_suffix}"
   local backend_file="${tfvars_dir}/backend-${env_name}.tfbackend"
