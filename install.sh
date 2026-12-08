@@ -1847,6 +1847,29 @@ write_azure_tls_files() (
   [ -s "${dir}/fullchain.pem" ] && [ -s "${dir}/privkey.pem" ] && chmod 600 "${dir}/fullchain.pem" "${dir}/privkey.pem"
 )
 
+# The files write_azure_tls_files saved in $1 on an earlier run of this env,
+# once its settings no longer use them -- the private key in there is
+# unencrypted. Only those two files: the directory goes too if nothing else
+# is in it.
+remove_azure_tls_files() {
+  local dir="$1"
+  [ -e "${dir}/fullchain.pem" ] || [ -e "${dir}/privkey.pem" ] || return 0
+  rm -f -- "${dir}/fullchain.pem" "${dir}/privkey.pem"
+  rmdir -- "$dir" 2>/dev/null || true
+  info "Removed the certificate files an earlier run saved in ${dir}/ — this deploy doesn't use them."
+}
+
+# A path from the settings file, resolved the way terraform-azurerm-ekai
+# resolves it: absolute, under ~, or relative to the repo root.
+azure_settings_path() {
+  case "$1" in
+    "") ;;
+    /*) echo "$1" ;;
+    \~/*) echo "${HOME}/${1#\~/}" ;;
+    *) echo "${AZURE_DEPLOY_DIR}/$1" ;;
+  esac
+}
+
 deploy_azure() {
   local token="$1"
 
@@ -1943,6 +1966,8 @@ deploy_azure() {
     info "Moved the older ${legacy_settings_file} to ${legacy_settings_file}.replaced."
   fi
 
+  [ "$azure_tls_source" = "file" ] || remove_azure_tls_files "${tfvars_dir}/${azure_env}-tls"
+
   local tls_json
   case "$azure_tls_source" in
     letsencrypt)
@@ -1953,6 +1978,7 @@ deploy_azure() {
         '{source: "key_vault", key_vault_id: $id, key_vault_certificate_name: $name}')
       ;;
     file)
+      # Replaces the files an earlier file-certificate run of this env saved.
       write_azure_tls_files "${tfvars_dir}/${azure_env}-tls" ||
         die "Couldn't write the certificate files to ${tfvars_dir}/${azure_env}-tls/ — check the files you gave and re-run."
       success "Certificate saved to ${tfvars_dir}/${azure_env}-tls/"
@@ -2031,12 +2057,17 @@ deploy_azure_run() {
 
   report_aws_azure_style_result "$AZURE_DEPLOY_DIR" "$azure_env" "$azure_dns_zone" "dns_zone_name_servers" "1" || return 1
 
-  # Nothing renews a certificate given as files.
-  local cert_file="${AZURE_DEPLOY_DIR}/env/${azure_env}-tls/fullchain.pem"
-  if [ -f "$cert_file" ]; then
-    echo "  ${bold}Your TLS certificate${reset} expires $(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2). Before then, put the"
-    echo "  renewed one in ${AZURE_DEPLOY_DIR}/env/${azure_env}-tls/ (fullchain.pem, privkey.pem) and"
-    echo "  re-run install.sh, choosing retry for env '${azure_env}'."
+  # Nothing renews a certificate given as files. Asked of the settings, not
+  # of whatever certificate files happen to be on disk.
+  local settings_file="${AZURE_DEPLOY_DIR}/env/${azure_env}.tfvars.json" cert_file="" key_file=""
+  if [ -f "$settings_file" ] && [ "$(jq -r '.tls.source // empty' "$settings_file")" = "file" ]; then
+    cert_file=$(azure_settings_path "$(jq -r '.tls.cert_file // empty' "$settings_file")")
+    key_file=$(azure_settings_path "$(jq -r '.tls.key_file // empty' "$settings_file")")
+  fi
+  if [ -n "$cert_file" ] && [ -f "$cert_file" ]; then
+    echo "  ${bold}Your TLS certificate${reset} expires $(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2). Before then,"
+    echo "  replace ${cert_file} and ${key_file} with the renewed"
+    echo "  certificate and key, and re-run install.sh, choosing retry for env '${azure_env}'."
     echo ""
   fi
 }
