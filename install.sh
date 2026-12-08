@@ -1027,9 +1027,11 @@ detect_partial_deploy() {
   # instead of `ls -t | grep` (shellcheck SC2010) -- `-nt` is a bash/POSIX
   # builtin on both Linux and macOS, unlike `stat`'s flags which differ
   # between them.
+  # *.tfvars.json too: terraform-azurerm-ekai's settings are written as JSON
+  # (see deploy_azure).
   shopt -s nullglob
   local f candidate=""
-  for f in "${tfvars_dir}"/*.tfvars; do
+  for f in "${tfvars_dir}"/*.tfvars "${tfvars_dir}"/*.tfvars.json; do
     [ "$(basename "$f")" = "customer.tfvars" ] && continue
     if [ -z "$candidate" ] || [ "$f" -nt "$candidate" ]; then
       candidate="$f"
@@ -1039,7 +1041,8 @@ detect_partial_deploy() {
   [ -n "$candidate" ] || return 0
 
   local env_name
-  env_name=$(basename "$candidate" .tfvars)
+  env_name=$(basename "$candidate" .json)
+  env_name=$(basename "$env_name" .tfvars)
 
   local artifact_file="${deploy_dir}/.self-deploy/${env_name}${artifact_suffix}"
   local backend_file="${tfvars_dir}/backend-${env_name}.tfbackend"
@@ -1389,8 +1392,8 @@ report_aws_azure_style_result() {
     echo "  (or parent DNS zone) — add an NS record for ${dns_zone} pointing at each:"
     echo "$name_servers" | sed 's/^/    /'
     echo "  DNS propagation can take anywhere from a few minutes to a few hours. Until it's"
-    echo "  done, the wildcard TLS cert can't be issued either — the URL above will fail or"
-    echo "  show a certificate warning in the meantime."
+    echo "  done, the URL above won't work — and with Let's Encrypt, the wildcard TLS cert"
+    echo "  can't be issued either, so it may show a certificate warning for a while after."
   fi
 
   local argocd_url
@@ -1653,9 +1656,11 @@ deploy_aws_run() {
 
 # ── Azure deployment ──────────────────────────────────────────────────────────
 # Checks every tool terraform-azurerm-ekai's self-deploy.sh needs (terraform,
-# kubectl, jq, dig -- no gcloud/gke-gcloud-auth-plugin equivalent: AKS auth
-# goes through the az CLI directly via `az aks get-credentials`, same as the
-# AWS path's own `aws`-direct EKS auth). No dedicated check_azure_permissions
+# kubectl, jq, dig, openssl -- no gcloud/gke-gcloud-auth-plugin equivalent:
+# AKS auth goes through the az CLI directly via `az aks get-credentials`,
+# same as the AWS path's own `aws`-direct EKS auth; openssl because
+# self-deploy.sh checks the TLS certificate, and because a .pfx certificate
+# gets converted here). No dedicated check_azure_permissions
 # pre-check exists yet (unlike AWS's iam:SimulatePrincipalPolicy / GCP's
 # testIamPermissions) -- terraform-azurerm-ekai's PERMISSIONS.md documents
 # the requirement, but nothing here surfaces it on a failure. self-deploy.sh
@@ -1666,6 +1671,7 @@ deploy_aws_run() {
 check_azure_tools() {
   reset_missing_tools
   need_common_cloud_tools
+  need openssl "Install it with: brew install openssl (macOS) or sudo apt install openssl / sudo yum install openssl (Linux) — on Windows, install it inside WSL following the Linux instructions."
   offer_auto_install_missing_tools
 }
 
@@ -1673,6 +1679,173 @@ check_azure_prereqs() {
   check_azure_tools
   [ -z "$_missing_tools" ]
 }
+
+# Where the wildcard certificate for *.<dns_zone> comes from -- the `tls`
+# setting in terraform-azurerm-ekai. Same idiom as ask_email_provider: sets
+# the caller's own locals (declared there) rather than taking output params:
+#   azure_tls_source         letsencrypt | key_vault | file
+#   azure_acme_email         letsencrypt
+#   azure_tls_kv_id          key_vault: the vault's resource ID
+#   azure_tls_kv_cert        key_vault: the certificate's name
+#   azure_tls_cert_file      file (PEM): the certificate (and chain)
+#   azure_tls_key_file       file (PEM): its private key
+#   azure_tls_key_password   file (PEM): the key's passphrase, if it has one
+#   azure_tls_pfx_file       file (.pfx/.p12)
+#   azure_tls_pfx_password   file (.pfx/.p12): its password (may be empty)
+# The files themselves are written by write_azure_tls_files, once the
+# terraform-azurerm-ekai checkout they go into exists.
+ask_azure_tls() {
+  local dns_zone="$1" tls_choice
+  echo "" >/dev/tty
+  echo "${bold}TLS certificate for *.${dns_zone}${reset}" >/dev/tty
+  echo "  1) Let's Encrypt — free, issued and renewed automatically" >/dev/tty
+  echo "  2) Your certificate in Azure Key Vault — when you renew it there, the cluster picks it up" >/dev/tty
+  echo "  3) Your certificate file (.pem/.crt and its key, or .pfx) — you replace it before it expires" >/dev/tty
+  printf "Choice [1]: " >/dev/tty
+  read -r tls_choice </dev/tty
+  case "${tls_choice:-1}" in
+    1)
+      azure_tls_source="letsencrypt"
+      info "Let's Encrypt registers the certificate to an email address and sends expiry notices there." >/dev/tty
+      while :; do
+        ask_required azure_acme_email "Email for Let's Encrypt"
+        [[ "$azure_acme_email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] && break
+        warn "\"${azure_acme_email}\" doesn't look like an email address." >/dev/tty
+        azure_acme_email=""
+      done
+      ;;
+    2)
+      azure_tls_source="key_vault"
+      ask_azure_tls_key_vault
+      ;;
+    3)
+      azure_tls_source="file"
+      ask_azure_tls_file
+      ;;
+    *) die "Invalid choice: $tls_choice" ;;
+  esac
+}
+
+ask_azure_tls_key_vault() {
+  local url="" vault="" id="" tenant sub
+  info "In the Azure Portal: your Key Vault → Certificates → the certificate → its current version → Certificate Identifier." >/dev/tty
+  while :; do
+    ask_required url "Key Vault certificate URL (https://<vault>.vault.azure.net/certificates/<name>)"
+    if [[ "$url" =~ ^https://([A-Za-z0-9-]{3,24})\.vault\.azure\.net/(certificates|secrets)/([A-Za-z0-9-]{1,127})(/[A-Za-z0-9]*)?/?$ ]]; then
+      vault="${BASH_REMATCH[1]}"
+      azure_tls_kv_cert="${BASH_REMATCH[3]}"
+      break
+    fi
+    warn "That isn't a Key Vault certificate URL — expected https://<vault>.vault.azure.net/certificates/<name>." >/dev/tty
+    url=""
+  done
+
+  # Terraform needs the vault's resource ID, not its URL (ESO's role
+  # assignment is scoped to it). Look in the deployment's own subscription
+  # first, then in the other subscriptions this login can see in the same
+  # tenant -- `az account list` without --refresh, which only reads the
+  # local cache and can't change which tenant az is logged in to.
+  id=$(az keyvault show --name "$vault" --subscription "$azure_subscription_id" --query id -o tsv 2>/dev/null || true)
+  if [ -z "$id" ]; then
+    tenant=$(az account show --subscription "$azure_subscription_id" --query tenantId -o tsv 2>/dev/null || true)
+    for sub in $(az account list --query "[?tenantId=='${tenant}'].id" -o tsv 2>/dev/null || true); do
+      [ "$sub" = "$azure_subscription_id" ] && continue
+      id=$(az keyvault show --name "$vault" --subscription "$sub" --query id -o tsv 2>/dev/null || true)
+      [ -n "$id" ] && break
+    done
+  fi
+  if [ -z "$id" ]; then
+    warn "Couldn't find Key Vault ${vault} in any subscription this login can see." >/dev/tty
+    while :; do
+      ask_required id "Its resource ID (Key Vault → Properties → Resource ID)"
+      [[ "$id" =~ ^/subscriptions/[0-9a-fA-F-]{36}/resource[Gg]roups/[^/]+/providers/Microsoft\.KeyVault/vaults/${vault}$ ]] && break
+      warn "Expected /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/${vault}." >/dev/tty
+      id=""
+    done
+  fi
+  azure_tls_kv_id="$id"
+  success "Key Vault ${vault}, certificate ${azure_tls_kv_cert}" >/dev/tty
+}
+
+ask_azure_tls_file() {
+  local cert="" key="" pass=""
+  while :; do
+    ask_required cert "Certificate file (.pem/.crt, or .pfx/.p12)"
+    cert="${cert/#\~/$HOME}"
+    [ -r "$cert" ] && break
+    warn "Can't read ${cert}." >/dev/tty
+    cert=""
+  done
+
+  if grep -q -- '-----BEGIN CERTIFICATE-----' "$cert"; then
+    azure_tls_cert_file="$cert"
+    info "The certificate file should hold your certificate followed by its intermediate certificate(s)." >/dev/tty
+    while :; do
+      ask_required key "Its private key file (.key/.pem)"
+      key="${key/#\~/$HOME}"
+      [ -r "$key" ] && grep -q -- '-----BEGIN .*PRIVATE KEY-----' "$key" && break
+      warn "${key} isn't a readable PEM private key." >/dev/tty
+      key=""
+    done
+    azure_tls_key_file="$key"
+    # nginx can't use a key with a passphrase: take it now, the key is
+    # written out without one.
+    if ! openssl pkey -in "$key" -noout -passin pass: </dev/null >/dev/null 2>&1; then
+      while :; do
+        printf "The private key has a passphrase — enter it: " >/dev/tty
+        read -rs pass </dev/tty
+        echo "" >/dev/tty
+        AZURE_TLS_PASS="$pass" openssl pkey -in "$key" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1 && break
+        warn "Wrong passphrase." >/dev/tty
+      done
+      azure_tls_key_password="$pass"
+    fi
+  else
+    # Anything that isn't PEM is taken to be PKCS#12. Checked now, password
+    # included, so a mistake surfaces before the deploy starts. Older .pfx
+    # files need OpenSSL 3's -legacy.
+    azure_tls_pfx_file="$cert"
+    while :; do
+      printf "Password for %s (Enter if it has none): " "$cert" >/dev/tty
+      read -rs pass </dev/tty
+      echo "" >/dev/tty
+      if AZURE_TLS_PASS="$pass" openssl pkcs12 -in "$cert" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1 ||
+        AZURE_TLS_PASS="$pass" openssl pkcs12 -legacy -in "$cert" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1; then
+        break
+      fi
+      warn "Wrong password, or ${cert} isn't a .pfx/.p12 or PEM certificate file." >/dev/tty
+    done
+    azure_tls_pfx_password="$pass"
+  fi
+}
+
+# Writes the certificate answered in ask_azure_tls_file into $1 as
+# fullchain.pem (the certificate, then its chain) and privkey.pem
+# (unencrypted) -- the files the `tls` setting points at. PEM blocks only:
+# openssl pkcs12 puts "Bag Attributes" text around each one. The body is a
+# subshell so the umask covers every file it creates; the directory and files
+# hold a private key.
+write_azure_tls_files() (
+  umask 077
+  local dir="$1" legacy=""
+  mkdir -p "$dir"
+  if [ -n "$azure_tls_pfx_file" ]; then
+    export AZURE_TLS_PASS="$azure_tls_pfx_password"
+    openssl pkcs12 -in "$azure_tls_pfx_file" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1 || legacy="-legacy"
+    {
+      openssl pkcs12 ${legacy:+"$legacy"} -in "$azure_tls_pfx_file" -clcerts -nokeys -passin env:AZURE_TLS_PASS
+      openssl pkcs12 ${legacy:+"$legacy"} -in "$azure_tls_pfx_file" -cacerts -nokeys -passin env:AZURE_TLS_PASS
+    } 2>/dev/null | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' >"${dir}/fullchain.pem"
+    openssl pkcs12 ${legacy:+"$legacy"} -in "$azure_tls_pfx_file" -nocerts -nodes -passin env:AZURE_TLS_PASS 2>/dev/null | openssl pkey -out "${dir}/privkey.pem"
+  else
+    awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' "$azure_tls_cert_file" >"${dir}/fullchain.pem"
+    export AZURE_TLS_PASS="$azure_tls_key_password"
+    openssl pkey -in "$azure_tls_key_file" -passin env:AZURE_TLS_PASS -out "${dir}/privkey.pem"
+  fi
+  # Checked explicitly: called as `write_azure_tls_files ... || die`, so set -e
+  # doesn't stop it partway through.
+  [ -s "${dir}/fullchain.pem" ] && [ -s "${dir}/privkey.pem" ] && chmod 600 "${dir}/fullchain.pem" "${dir}/privkey.pem"
+)
 
 deploy_azure() {
   local token="$1"
@@ -1718,13 +1891,18 @@ deploy_azure() {
 
   echo "" >/dev/tty
   info "dns_zone is the domain (or subdomain) you control DNS for — Ekai creates an Azure DNS zone under it, which you'll delegate to Azure's nameservers at your registrar afterward." >/dev/tty
-  local azure_dns_zone
-  ask_required azure_dns_zone "DNS zone (e.g. example.com)"
+  local azure_dns_zone=""
+  while :; do
+    ask_required azure_dns_zone "DNS zone (e.g. ekai.example.com)"
+    [[ "$azure_dns_zone" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] && break
+    warn "\"${azure_dns_zone}\" isn't a domain name — every app hostname (portal.<zone>, ...) and the TLS certificate are built on it." >/dev/tty
+    azure_dns_zone=""
+  done
 
-  echo "" >/dev/tty
-  info "acme_email is used by cert-manager to register a Let's Encrypt ACME account and issue the wildcard TLS certificate for your domain — registration fails without a real address." >/dev/tty
-  local azure_acme_email
-  ask_required azure_acme_email "ACME email"
+  local azure_tls_source="" azure_acme_email="" azure_tls_kv_id="" azure_tls_kv_cert=""
+  local azure_tls_cert_file="" azure_tls_key_file="" azure_tls_key_password=""
+  local azure_tls_pfx_file="" azure_tls_pfx_password=""
+  ask_azure_tls "$azure_dns_zone"
 
   local email_provider sendgrid_api_key sendgrid_from_email
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
@@ -1742,58 +1920,89 @@ deploy_azure() {
     rm -f "$tarball"
     success "Downloaded terraform-azurerm-ekai"
   fi
+  # The settings below are JSON with a `tls` setting, which a checkout from
+  # before both were supported can't read.
+  [ -f "${AZURE_DEPLOY_DIR}/scripts/lib/config.sh" ] ||
+    die "${AZURE_DEPLOY_DIR} is an older copy of terraform-azurerm-ekai than this installer needs. Move it somewhere else (keep it if it holds an earlier deployment: settings in env/, credentials in .self-deploy/) and re-run to download a current one."
 
+  # Settings go in env/<env>.tfvars.json -- JSON, so jq escapes every value
+  # properly, and only what this deployment sets: everything else has a
+  # default in terraform-azurerm-ekai's variables. An env from an older
+  # installer run may still have env/<env>.tfvars (HCL) instead; whichever
+  # exists is the one to keep or overwrite, and the scripts refuse to run
+  # with both.
   local tfvars_dir="${AZURE_DEPLOY_DIR}/env"
-  local tfvars_file="${tfvars_dir}/${azure_env}.tfvars"
+  local settings_file="${tfvars_dir}/${azure_env}.tfvars.json"
+  local legacy_settings_file="${tfvars_dir}/${azure_env}.tfvars"
+  local existing_settings="$settings_file"
+  [ ! -f "$settings_file" ] && [ -f "$legacy_settings_file" ] && existing_settings="$legacy_settings_file"
 
-  check_tfvars_overwrite "$tfvars_file" deploy_azure_run "$azure_env" "$azure_dns_zone" || return
+  check_tfvars_overwrite "$existing_settings" deploy_azure_run "$azure_env" "$azure_dns_zone" || return
+  if [ -f "$legacy_settings_file" ]; then
+    mv "$legacy_settings_file" "${legacy_settings_file}.replaced"
+    info "Moved the older ${legacy_settings_file} to ${legacy_settings_file}.replaced."
+  fi
 
-  # Anchored, literal substitutions only — no \b word-boundary (BSD/macOS
-  # sed doesn't support it; it silently no-ops instead of erroring, which
-  # would leave every "customer" placeholder in place with no warning).
-  # Unlike AWS/GCP, several of these have no Terraform-side default at all
-  # (resource_group_name, cluster_name, log_analytics_workspace_name are all
-  # required variables -- see variables.tf) -- left un-substituted, every one
-  # of them would literally contain "customer" regardless of the env name
-  # just chosen, colliding with any other deployment in the same subscription.
-  sed \
-    -e "s/^subscription_id[[:space:]]*=[[:space:]]*\"00000000-0000-0000-0000-000000000000\"/subscription_id = \"${azure_subscription_id}\"/" \
-    -e "s/^region[[:space:]]*=[[:space:]]*\"northeurope\"/region          = \"${azure_region}\"/" \
-    -e "s/^env_name[[:space:]]*=[[:space:]]*\"customer\"/env_name = \"${azure_env}\"/" \
-    -e "s/^resource_group_name[[:space:]]*=[[:space:]]*\"ekai-saas-customer\"/resource_group_name = \"ekai-saas-${azure_env}\"/" \
-    -e "s/^cluster_name[[:space:]]*=[[:space:]]*\"ekai-saas-aks-customer\"/cluster_name    = \"ekai-saas-aks-${azure_env}\"/" \
-    -e "s/^log_analytics_workspace_name[[:space:]]*=[[:space:]]*\"ekaiaksworkspace-customer\"/log_analytics_workspace_name = \"ekaiaksworkspace-${azure_env}\"/" \
-    -e "s/^dns_zone[[:space:]]*=[[:space:]]*\"customer.ekai.ai\".*/dns_zone        = \"${azure_dns_zone}\"/" \
-    -e "s/^acme_email[[:space:]]*=[[:space:]]*\"REPLACE_ME\"/acme_email = \"${azure_acme_email}\"/" \
-    "${tfvars_dir}/customer.tfvars" > "$tfvars_file"
+  local tls_json
+  case "$azure_tls_source" in
+    letsencrypt)
+      tls_json='{"source": "letsencrypt"}'
+      ;;
+    key_vault)
+      tls_json=$(jq -n --arg id "$azure_tls_kv_id" --arg name "$azure_tls_kv_cert" \
+        '{source: "key_vault", key_vault_id: $id, key_vault_certificate_name: $name}')
+      ;;
+    file)
+      write_azure_tls_files "${tfvars_dir}/${azure_env}-tls" ||
+        die "Couldn't write the certificate files to ${tfvars_dir}/${azure_env}-tls/ — check the files you gave and re-run."
+      success "Certificate saved to ${tfvars_dir}/${azure_env}-tls/"
+      tls_json=$(jq -n --arg env "$azure_env" \
+        '{source: "file", cert_file: "env/\($env)-tls/fullchain.pem", key_file: "env/\($env)-tls/privkey.pem"}')
+      ;;
+  esac
 
-  {
-    echo ""
-    echo "# Added by install.sh — deploy token + licensing portal, same values"
-    echo "# written to .env for the local Docker path."
-    echo "secret_value_overrides = {"
-    echo "  EKAI_DEPLOY_TOKEN         = \"${token}\""
-    echo "  EKAI_LICENSING_PORTAL_URL = \"${PORTAL_URL}\""
-    # Azure isn't AWS -- same reason the GCP path sets this -- so the
-    # ai-core CloudWatch loader doesn't try (and fail) to init against a
-    # real AWS account this deployment has no relationship with.
-    echo "  SKIP_CLOUDWATCH           = \"true\""
-    echo "  EMAIL_PROVIDER            = \"${email_provider}\""
-    case "$email_provider" in
-      sendgrid)
-        echo "  SENDGRID_API_KEY          = \"${sendgrid_api_key}\""
-        echo "  SENDGRID_FROM_EMAIL       = \"${sendgrid_from_email}\""
-        ;;
-      ses)
-        echo "  SES_AWS_REGION            = \"${ses_aws_region}\""
-        echo "  AWS_ACCESS_KEY_ID         = \"${ses_access_key_id}\""
-        echo "  AWS_SECRET_ACCESS_KEY     = \"${ses_secret_access_key}\""
-        echo "  AWS_SES_FROM_EMAIL        = \"${ses_from_email}\""
-        ;;
-    esac
-    echo "}"
-  } >> "$tfvars_file"
-  success "${tfvars_file} written"
+  # Deploy token + licensing portal, same values written to .env for the
+  # local Docker path. SKIP_CLOUDWATCH: Azure isn't AWS -- same reason the
+  # GCP path sets it -- so the ai-core CloudWatch loader doesn't try (and
+  # fail) to init against a real AWS account this deployment has no
+  # relationship with. Secrets go to jq through the environment, not its
+  # command line, which other users on the machine can read (ps).
+  local overrides
+  overrides=$(EKAI_TOKEN="$token" jq -n --arg portal "$PORTAL_URL" --arg provider "$email_provider" \
+    '{EKAI_DEPLOY_TOKEN: env.EKAI_TOKEN, EKAI_LICENSING_PORTAL_URL: $portal, SKIP_CLOUDWATCH: "true", EMAIL_PROVIDER: $provider}')
+  case "$email_provider" in
+    sendgrid)
+      overrides=$(SENDGRID_KEY="$sendgrid_api_key" jq --arg from "$sendgrid_from_email" \
+        '. + {SENDGRID_API_KEY: env.SENDGRID_KEY, SENDGRID_FROM_EMAIL: $from}' <<<"$overrides")
+      ;;
+    ses)
+      overrides=$(SES_SECRET="$ses_secret_access_key" jq --arg region "$ses_aws_region" --arg key_id "$ses_access_key_id" --arg from "$ses_from_email" \
+        '. + {SES_AWS_REGION: $region, AWS_ACCESS_KEY_ID: $key_id, AWS_SECRET_ACCESS_KEY: env.SES_SECRET, AWS_SES_FROM_EMAIL: $from}' <<<"$overrides")
+      ;;
+  esac
+
+  (
+    umask 077
+    OVERRIDES="$overrides" jq -n \
+      --arg subscription_id "$azure_subscription_id" \
+      --arg region "$azure_region" \
+      --arg env_name "$azure_env" \
+      --arg dns_zone "$azure_dns_zone" \
+      --arg acme_email "$azure_acme_email" \
+      --argjson tls "$tls_json" \
+      '{
+        subscription_id: $subscription_id,
+        region: $region,
+        env_name: $env_name,
+        resource_group_name: ("ekai-saas-" + $env_name),
+        dns_zone: $dns_zone,
+        tls: $tls
+      }
+      + (if $acme_email == "" then {} else {acme_email: $acme_email} end)
+      + {secret_value_overrides: (env.OVERRIDES | fromjson)}' >"$settings_file"
+  )
+  chmod 600 "$settings_file"
+  success "${settings_file} written"
 
   deploy_azure_run "$azure_env" "$azure_dns_zone"
 }
@@ -1805,6 +2014,7 @@ deploy_azure_run() {
   echo ""
   info "Ready to deploy to Azure (env=${azure_env})."
   info "This runs terraform-azurerm-ekai/scripts/self-deploy.sh, which will:"
+  echo "  - check your settings (and your own TLS certificate, if you gave one)"
   echo "  - register required Azure resource providers"
   echo "  - create a scoped deployer Service Principal (Owner, scoped to one resource group)"
   echo "  - run 2 terraform applies (creates real, billable Azure resources)"
@@ -1819,7 +2029,16 @@ deploy_azure_run() {
   # as the AWS path's call below.
   ( cd "$AZURE_DEPLOY_DIR" && ./scripts/self-deploy.sh --skip-dns-wait "$azure_env" ) >/dev/tty
 
-  report_aws_azure_style_result "$AZURE_DEPLOY_DIR" "$azure_env" "$azure_dns_zone" "dns_zone_name_servers" "1"
+  report_aws_azure_style_result "$AZURE_DEPLOY_DIR" "$azure_env" "$azure_dns_zone" "dns_zone_name_servers" "1" || return 1
+
+  # Nothing renews a certificate given as files.
+  local cert_file="${AZURE_DEPLOY_DIR}/env/${azure_env}-tls/fullchain.pem"
+  if [ -f "$cert_file" ]; then
+    echo "  ${bold}Your TLS certificate${reset} expires $(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2). Before then, put the"
+    echo "  renewed one in ${AZURE_DEPLOY_DIR}/env/${azure_env}-tls/ (fullchain.pem, privkey.pem) and"
+    echo "  re-run install.sh, choosing retry for env '${azure_env}'."
+    echo ""
+  fi
 }
 
 deploy_cloud() {
@@ -1943,9 +2162,12 @@ main() {
       y|Y|yes|Yes)
         if check_azure_prereqs; then
           local tfvars_dir="${AZURE_DEPLOY_DIR}/env"
-          local tfvars_file="${tfvars_dir}/${partial_azure_env}.tfvars"
           local resume_dns_zone
-          resume_dns_zone=$(grep -E '^dns_zone[[:space:]]*=' "$tfvars_file" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
+          if [ -f "${tfvars_dir}/${partial_azure_env}.tfvars.json" ]; then
+            resume_dns_zone=$(jq -r '.dns_zone // empty' "${tfvars_dir}/${partial_azure_env}.tfvars.json" || true)
+          else
+            resume_dns_zone=$(grep -E '^dns_zone[[:space:]]*=' "${tfvars_dir}/${partial_azure_env}.tfvars" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
+          fi
           deploy_azure_run "$partial_azure_env" "$resume_dns_zone"
           return
         else
