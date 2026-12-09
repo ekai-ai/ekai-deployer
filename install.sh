@@ -1860,6 +1860,253 @@ remove_azure_tls_files() {
   info "Removed the certificate files an earlier run saved in ${dir}/ — this deploy doesn't use them."
 }
 
+# Reads a number from 1 to $2 on the tty ($1 is the prompt), re-asking until
+# it gets one, and prints it. Called as $(ask_number ...), where set -e
+# doesn't reach: the exit on end of input (Ctrl-D) is explicit.
+ask_number() {
+  local n=""
+  while :; do
+    printf "%s [1-%s]: " "$1" "$2" >/dev/tty
+    read -r n </dev/tty || exit 1
+    if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "$2" ]; then
+      echo "$n"
+      return 0
+    fi
+  done
+}
+
+# IPv4 ranges, for the network questions: the same overlap test as
+# terraform-azurerm-ekai's scripts/lib/net.sh, which isn't downloaded yet
+# when they're asked.
+ipv4_to_int() {
+  local a b c d
+  IFS=. read -r a b c d <<<"$1"
+  echo $(((a << 24) | (b << 16) | (c << 8) | d))
+}
+int_to_ipv4() {
+  echo "$((($1 >> 24) & 255)).$((($1 >> 16) & 255)).$((($1 >> 8) & 255)).$(($1 & 255))"
+}
+# cidr_overlap A B: succeeds when the IPv4 ranges A and B share an address
+# (the same network at the shorter of the two prefix lengths). IPv6 never
+# overlaps here.
+cidr_overlap() {
+  local a_ip=${1%/*} a_len=${1#*/} b_ip=${2%/*} b_len=${2#*/} len mask
+  [[ "$a_ip" == *:* || "$b_ip" == *:* ]] && return 1
+  len=$((a_len < b_len ? a_len : b_len))
+  mask=$(((0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF))
+  [ $(($(ipv4_to_int "$a_ip") & mask)) -eq $(($(ipv4_to_int "$b_ip") & mask)) ]
+}
+# What AKS refuses for its own ranges and the VNet's.
+AKS_RESERVED_RANGES="169.254.0.0/16 172.30.0.0/16 172.31.0.0/16 192.0.2.0/24"
+
+# cidr_clash <range> <ranges...>: prints the first of the ranges that <range>
+# overlaps; fails if none.
+cidr_clash() {
+  local cidr="$1" r
+  shift
+  for r in "$@"; do
+    if cidr_overlap "$cidr" "$r"; then
+      echo "$r"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ask_azure_cidr <prompt> <ranges in use, space-separated> <candidate>...:
+# asks for a private IPv4 range that overlaps none of the ranges in use nor
+# AKS's reserved ones, offering the first candidate that fits. Prints it as
+# a network address (10.1.5.0/16 comes back as 10.1.0.0/16). Like
+# ask_number, called in $(...).
+ask_azure_cidr() {
+  local prompt="$1" taken="$2" suggestion="" cidr="" clash len
+  shift 2
+  for cidr in "$@"; do
+    # Word-split on purpose: both are space-separated lists of ranges.
+    # shellcheck disable=SC2086
+    if ! cidr_clash "$cidr" $taken $AKS_RESERVED_RANGES >/dev/null; then
+      suggestion="$cidr"
+      break
+    fi
+  done
+  while :; do
+    printf "%s [%s]: " "$prompt" "$suggestion" >/dev/tty
+    read -r cidr </dev/tty || exit 1
+    cidr="${cidr:-$suggestion}"
+    if [[ ! "$cidr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]|[12][0-9]|3[0-2])$ ]] ||
+      [ "${BASH_REMATCH[1]}" -gt 255 ] || [ "${BASH_REMATCH[2]}" -gt 255 ] || [ "${BASH_REMATCH[3]}" -gt 255 ] || [ "${BASH_REMATCH[4]}" -gt 255 ]; then
+      warn "\"${cidr}\" isn't an IPv4 range like 10.1.0.0/16." >/dev/tty
+      continue
+    fi
+    # shellcheck disable=SC2086
+    if clash=$(cidr_clash "$cidr" $taken $AKS_RESERVED_RANGES); then
+      warn "${cidr} overlaps ${clash}, which is in use or reserved by AKS." >/dev/tty
+      continue
+    fi
+    len=${cidr#*/}
+    echo "$(int_to_ipv4 $(($(ipv4_to_int "${cidr%/*}") & ((0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF))))/${len}"
+    return 0
+  done
+}
+
+# Which resource group the env goes in: the resource_group_name and
+# shared_resource_group settings. Sets the caller's locals (declared there):
+#   azure_resource_group          the group's name
+#   azure_shared_resource_group   true when it already holds other resources
+ask_azure_resource_group() {
+  local env="$1" rg="" exists count names
+  echo "" >/dev/tty
+  info "Everything Ekai deploys goes in one resource group. Press Enter to have a new one created, or give the name of one you already have." >/dev/tty
+  while :; do
+    printf "Resource group [ekai-saas-%s]: " "$env" >/dev/tty
+    read -r rg </dev/tty
+    rg="${rg:-ekai-saas-${env}}"
+    if [[ ! "$rg" =~ ^[-A-Za-z0-9._()]{0,89}[-A-Za-z0-9_()]$ ]]; then
+      warn "\"${rg}\" isn't a resource group name: letters, digits and - _ . ( ), up to 90, not ending in a period." >/dev/tty
+      continue
+    fi
+    exists=$(az group exists --name "$rg" --subscription "$azure_subscription_id" 2>/dev/null) ||
+      die "Couldn't check resource group ${rg} — is az logged in to subscription ${azure_subscription_id}?"
+    if [ "$exists" != "true" ]; then
+      azure_shared_resource_group=false
+      break
+    fi
+    count=$(az resource list --resource-group "$rg" --subscription "$azure_subscription_id" --query 'length(@)' -o tsv 2>/dev/null) ||
+      die "Couldn't list what's in resource group ${rg}."
+    if [ "$count" = "0" ]; then
+      info "${rg} exists and is empty: Ekai uses it as its own." >/dev/tty
+      azure_shared_resource_group=false
+      break
+    fi
+    names=$(az resource list --resource-group "$rg" --subscription "$azure_subscription_id" --query '[:3].name' -o tsv 2>/dev/null | paste -sd, - | sed 's/,/, /g')
+    [ "$count" -gt 3 ] && names="${names}, ..."
+    warn "${rg} already holds ${count} resources (${names}). Ekai can share it, but its deployer then gets a role limited to the resource types Ekai creates instead of Owner, and Azure can't narrow that to Ekai's own resources: it could also change other Key Vaults, databases, VNets or AKS clusters in the group. The checks before the deploy list any it finds. A resource group of its own avoids that." >/dev/tty
+    if ask_yes_no "Deploy into ${rg} anyway?" n; then
+      azure_shared_resource_group=true
+      break
+    fi
+  done
+  azure_resource_group="$rg"
+}
+
+# Where AKS and PostgreSQL go: the `network` setting. Sets the caller's local
+# azure_network_json (declared there): empty for a VNet of Ekai's own (the
+# default), or the setting for a VNet the client already has.
+ask_azure_network() {
+  local region="$1" vnets count i choice vnet_json vnet_name vnet_id usage subnets n sub name free delegation prefix
+  local aks_id="" pg_id="" plugin_mode="" service_cidr dns_ip pod_cidr="" taken
+  # The default node pools (3 system + 6 apps at most) plus upgrade surge come
+  # to 14 nodes: one address each with overlay, 31 with classic Azure CNI
+  # (30 pods per node plus the node).
+  local needed_classic=434 needed_overlay=14
+  azure_network_json=""
+  echo "" >/dev/tty
+  info "Ekai creates its own VNet (10.0.0.0/16) unless you'd rather use one you already have, e.g. one peered with your other networks. It needs two subnets: one for AKS and one for PostgreSQL." >/dev/tty
+  ask_yes_no "Use a VNet you already have?" n || return 0
+
+  vnets=$(az network vnet list --subscription "$azure_subscription_id" -o json 2>/dev/null) ||
+    die "Couldn't list the VNets in subscription ${azure_subscription_id}."
+  vnets=$(jq --arg r "$region" '[.[] | select((.location | ascii_downcase | gsub(" "; "")) == ($r | ascii_downcase | gsub(" "; "")))]' <<<"$vnets")
+  count=$(jq 'length' <<<"$vnets")
+  if [ "$count" -eq 0 ]; then
+    warn "This subscription has no VNet in ${region}; the VNet has to be in the same subscription and region as the deployment." >/dev/tty
+    ask_yes_no "Let Ekai create its own VNet instead?" y && return 0
+    die "Create the VNet and its two subnets first, then re-run install.sh."
+  fi
+  echo "VNets in ${region}:" >/dev/tty
+  for i in $(seq 1 "$count"); do
+    jq -r --argjson i "$((i - 1))" '.[$i] | "  \($i + 1)) \(.name) (resource group \(.resourceGroup)): \(.addressSpace.addressPrefixes | join(", "))"' <<<"$vnets" >/dev/tty
+  done
+  choice=$(ask_number "VNet" "$count")
+  vnet_json=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$vnets")
+  vnet_id=$(jq -r '.id' <<<"$vnet_json")
+  vnet_name=$(jq -r '.name' <<<"$vnet_json")
+
+  usage=$(az network vnet list-usage --resource-group "$(jq -r '.resourceGroup' <<<"$vnet_json")" --name "$vnet_name" \
+    --subscription "$azure_subscription_id" -o json 2>/dev/null || echo '[]')
+  subnets=$(jq --argjson usage "$usage" '[.subnets[]? | . as $s | {
+      id, name,
+      prefix: (.addressPrefix // .addressPrefixes[0]),
+      delegation: ([.delegations[]?.serviceName] | join(", ")),
+      free: ([$usage[] | select((.id | ascii_downcase) == ($s.id | ascii_downcase)) | .limit - .currentValue] | first)
+    }]' <<<"$vnet_json")
+  n=$(jq 'length' <<<"$subnets")
+  [ "$n" -ge 2 ] || die "${vnet_name} has fewer than two subnets. Add one for AKS and one for PostgreSQL, then re-run install.sh."
+  echo "Subnets of ${vnet_name}:" >/dev/tty
+  jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name)  \(.value.prefix)  \(.value.free // "?") free\(if .value.delegation != "" then ", delegated to \(.value.delegation)" else "" end)"' <<<"$subnets" >/dev/tty
+
+  while :; do
+    choice=$(ask_number "Subnet for AKS" "$n")
+    sub=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$subnets")
+    name=$(jq -r '.name' <<<"$sub")
+    delegation=$(jq -r '.delegation' <<<"$sub")
+    free=$(jq -r '.free // empty' <<<"$sub")
+    if [ -n "$delegation" ]; then
+      warn "${name} is delegated to ${delegation}; AKS needs a subnet without a delegation." >/dev/tty
+      continue
+    fi
+    plugin_mode=""
+    if [ -n "$free" ] && [ "$free" -lt "$needed_classic" ]; then
+      if [ "$free" -lt "$needed_overlay" ]; then
+        warn "${name} has ${free} free addresses; even with Azure CNI Overlay the cluster needs ${needed_overlay}." >/dev/tty
+        continue
+      fi
+      warn "${name} has ${free} free addresses. With classic Azure CNI every pod takes one, so the default node pools need ${needed_classic}." >/dev/tty
+      if ! ask_yes_no "Use Azure CNI Overlay instead (pods get addresses outside your VNet, the subnet needs one per node)?" y; then
+        continue
+      fi
+      plugin_mode="overlay"
+    fi
+    aks_id=$(jq -r '.id' <<<"$sub")
+    break
+  done
+
+  while :; do
+    choice=$(ask_number "Subnet for PostgreSQL" "$n")
+    sub=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$subnets")
+    name=$(jq -r '.name' <<<"$sub")
+    prefix=$(jq -r '.prefix' <<<"$sub")
+    if [ "$(jq -r '.id' <<<"$sub")" = "$aks_id" ]; then
+      warn "PostgreSQL needs its own subnet, not the AKS one." >/dev/tty
+      continue
+    fi
+    # Asked again each time: the client may have just delegated it.
+    delegation=$(az network vnet subnet show --ids "$(jq -r '.id' <<<"$sub")" --query 'delegations[].serviceName' -o tsv 2>/dev/null | paste -sd, - || true)
+    if [ -n "$delegation" ] && [ "$delegation" != "Microsoft.DBforPostgreSQL/flexibleServers" ]; then
+      warn "${name} is delegated to ${delegation}. PostgreSQL needs a subnet of its own, delegated to Microsoft.DBforPostgreSQL/flexibleServers." >/dev/tty
+      continue
+    fi
+    if [ -z "$delegation" ]; then
+      warn "${name} isn't delegated. PostgreSQL needs a subnet delegated to it, which then can't hold anything else. To delegate this one, run this in another terminal and pick it again:" >/dev/tty
+      echo "    az network vnet subnet update --ids $(jq -r '.id' <<<"$sub") --delegations Microsoft.DBforPostgreSQL/flexibleServers" >/dev/tty
+      continue
+    fi
+    if [ "${prefix#*/}" -gt 28 ]; then
+      warn "${name} is a /${prefix#*/}; PostgreSQL needs at least a /28." >/dev/tty
+      continue
+    fi
+    pg_id=$(jq -r '.id' <<<"$sub")
+    break
+  done
+
+  # The cluster's internal ranges can't overlap the VNet or the networks
+  # it's peered with (nor anything reached over VPN, which Azure can't show).
+  taken=$(jq -r '[.addressSpace.addressPrefixes[], (.virtualNetworkPeerings[]?.remoteAddressSpace.addressPrefixes[]?)] | unique | join(" ")' <<<"$vnet_json")
+  info "The cluster gives its services addresses from a range of its own. It can't overlap ${vnet_name} (${taken// /, }), or any other network the cluster has to reach." >/dev/tty
+  service_cidr=$(ask_azure_cidr "Service range" "$taken" 10.1.0.0/16 172.20.0.0/16 192.168.0.0/16)
+  dns_ip=$(int_to_ipv4 $(($(ipv4_to_int "${service_cidr%/*}") + 10)))
+  if [ "$plugin_mode" = "overlay" ]; then
+    pod_cidr=$(ask_azure_cidr "Pod range" "$taken $service_cidr" 10.244.0.0/16 172.24.0.0/16 100.64.0.0/16)
+  fi
+
+  azure_network_json=$(jq -n --arg vnet "$vnet_id" --arg aks "$aks_id" --arg pg "$pg_id" --arg mode "$plugin_mode" \
+    --arg svc "$service_cidr" --arg dns "$dns_ip" --arg pod "$pod_cidr" '
+    {vnet_id: $vnet, aks_subnet_id: $aks, postgres_subnet_id: $pg}
+    + (if $mode == "" then {} else {plugin_mode: $mode, pod_cidr: $pod} end)
+    + (if $svc == "10.1.0.0/16" then {} else {service_cidr: $svc, dns_service_ip: $dns} end)')
+  success "VNet ${vnet_name}${plugin_mode:+, Azure CNI Overlay}" >/dev/tty
+}
+
 # A path from the settings file, resolved the way terraform-azurerm-ekai
 # resolves it: absolute, under ~, or relative to the repo root.
 azure_settings_path() {
@@ -1913,6 +2160,12 @@ deploy_azure() {
     fi
   done
 
+  local azure_resource_group="" azure_shared_resource_group=false
+  ask_azure_resource_group "$azure_env"
+
+  local azure_network_json=""
+  ask_azure_network "$azure_region"
+
   echo "" >/dev/tty
   info "dns_zone is the domain (or subdomain) you control DNS for — Ekai creates an Azure DNS zone under it, which you'll delegate to Azure's nameservers at your registrar afterward." >/dev/tty
   local azure_dns_zone=""
@@ -1946,8 +2199,14 @@ deploy_azure() {
   fi
   # The settings below are JSON with a `tls` setting, which a checkout from
   # before both were supported can't read.
-  [ -f "${AZURE_DEPLOY_DIR}/scripts/lib/config.sh" ] ||
+  # A VNet or shared resource group answered above needs a checkout that
+  # knows those settings; an older one would quietly deploy without them.
+  local azure_settings_vars="${AZURE_DEPLOY_DIR}/examples/self-deploy/root/variables.tf"
+  if [ ! -f "${AZURE_DEPLOY_DIR}/scripts/lib/config.sh" ] ||
+    { [ -n "$azure_network_json" ] && ! grep -q '^variable "network"' "$azure_settings_vars"; } ||
+    { [ "$azure_shared_resource_group" = true ] && ! grep -q '^variable "shared_resource_group"' "$azure_settings_vars"; }; then
     die "${AZURE_DEPLOY_DIR} is an older copy of terraform-azurerm-ekai than this installer needs. Move it somewhere else (keep it if it holds an earlier deployment: settings in env/, credentials in .self-deploy/) and re-run to download a current one."
+  fi
 
   # Settings go in env/<env>.tfvars.json -- JSON, so jq escapes every value
   # properly, and only what this deployment sets: everything else has a
@@ -2014,6 +2273,9 @@ deploy_azure() {
       --arg subscription_id "$azure_subscription_id" \
       --arg region "$azure_region" \
       --arg env_name "$azure_env" \
+      --arg resource_group "$azure_resource_group" \
+      --argjson shared "$azure_shared_resource_group" \
+      --argjson network "${azure_network_json:-null}" \
       --arg dns_zone "$azure_dns_zone" \
       --arg acme_email "$azure_acme_email" \
       --argjson tls "$tls_json" \
@@ -2021,10 +2283,12 @@ deploy_azure() {
         subscription_id: $subscription_id,
         region: $region,
         env_name: $env_name,
-        resource_group_name: ("ekai-saas-" + $env_name),
+        resource_group_name: $resource_group,
         dns_zone: $dns_zone,
         tls: $tls
       }
+      + (if $shared then {shared_resource_group: true} else {} end)
+      + (if $network == null then {} else {network: $network} end)
       + (if $acme_email == "" then {} else {acme_email: $acme_email} end)
       + {secret_value_overrides: (env.OVERRIDES | fromjson)}' >"$settings_file"
   )
@@ -2041,9 +2305,13 @@ deploy_azure_run() {
   echo ""
   info "Ready to deploy to Azure (env=${azure_env})."
   info "This runs terraform-azurerm-ekai/scripts/self-deploy.sh, which will:"
-  echo "  - check your settings (and your own TLS certificate, if you gave one)"
+  local settings_file="${AZURE_DEPLOY_DIR}/env/${azure_env}.tfvars.json" deployer_role="Owner, scoped to one resource group"
+  if [ -f "$settings_file" ] && [ "$(jq -r '.shared_resource_group // false' "$settings_file")" = "true" ]; then
+    deployer_role="limited to the resource types Ekai creates, in your shared resource group"
+  fi
+  echo "  - check your settings (and your own TLS certificate and VNet, if you gave them)"
   echo "  - register required Azure resource providers"
-  echo "  - create a scoped deployer Service Principal (Owner, scoped to one resource group)"
+  echo "  - create a scoped deployer Service Principal (${deployer_role})"
   echo "  - run 2 terraform applies (creates real, billable Azure resources)"
   # --skip-dns-wait: Azure's wildcard cert issuance is async (DNS-01 via
   # cert-manager against the zone self-deploy.sh just created, not a
@@ -2060,7 +2328,7 @@ deploy_azure_run() {
 
   # Nothing renews a certificate given as files. Asked of the settings, not
   # of whatever certificate files happen to be on disk.
-  local settings_file="${AZURE_DEPLOY_DIR}/env/${azure_env}.tfvars.json" cert_file="" key_file=""
+  local cert_file="" key_file=""
   if [ -f "$settings_file" ] && [ "$(jq -r '.tls.source // empty' "$settings_file")" = "file" ]; then
     cert_file=$(azure_settings_path "$(jq -r '.tls.cert_file // empty' "$settings_file")")
     key_file=$(azure_settings_path "$(jq -r '.tls.key_file // empty' "$settings_file")")
