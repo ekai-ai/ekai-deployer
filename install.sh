@@ -1961,13 +1961,17 @@ ask_azure_cidr() {
   done
 }
 
-# azure_env_deployed <group> <env>: the group holds Ekai env <env> from an
-# earlier run -- tagged for it by self-deploy.sh, or holding its Terraform
-# state (an install from before the tag).
-azure_env_deployed() {
-  local tag
-  tag=$(az group show --name "$1" --subscription "$azure_subscription_id" --query 'tags."ekai-managed"' -o tsv 2>/dev/null) || return 1
-  [ "$tag" = "$2" ] || az storage account show --name "ekaiterraform$2" --resource-group "$1" --subscription "$azure_subscription_id" &>/dev/null
+# azure_env_group <env>: prints the resource group that already holds Ekai env
+# <env> from an earlier run, wherever it is -- the one with its Terraform state
+# (storage account ekaiterraform<env>), or one self-deploy.sh created and
+# tagged for it. Prints nothing if there's none; returns 1 if az fails.
+# az resource list rather than az storage account list: it works before
+# Microsoft.Storage is registered in the subscription.
+azure_env_group() {
+  local rg
+  rg=$(az resource list --subscription "$azure_subscription_id" --resource-type Microsoft.Storage/storageAccounts --name "ekaiterraform${1}" --query '[0].resourceGroup' -o tsv 2>/dev/null) || return 1
+  [ -n "$rg" ] || rg=$(az group list --subscription "$azure_subscription_id" --tag "ekai-managed=${1}" --query '[0].name' -o tsv 2>/dev/null) || return 1
+  echo "$rg"
 }
 
 # Which resource group the env goes in: the resource_group_name and
@@ -1993,9 +1997,6 @@ ask_azure_resource_group() {
     if [ "$exists" != "true" ]; then
       azure_shared_resource_group=false
       break
-    fi
-    if azure_env_deployed "$rg" "$env"; then
-      die "${rg} already holds Ekai env \"${env}\" from an earlier run. Re-run install.sh and choose to retry that deploy, or use another environment name."
     fi
     resources=$(az resource list --resource-group "$rg" --subscription "$azure_subscription_id" -o json 2>/dev/null) ||
       die "Couldn't list what's in resource group ${rg}."
@@ -2213,7 +2214,7 @@ deploy_azure() {
 
   echo "" >/dev/tty
   warn "The environment name becomes part of every Azure resource this creates — it must be unique per deployment, lowercase letters/numbers only, and 11 characters or fewer. The tightest constraint is the Terraform state storage account, named \"ekaiterraform<env>\": Azure storage account names allow only lowercase letters and digits (no hyphens/underscores/uppercase) and cap at 24 chars total, and \"ekaiterraform\" alone is already 13 of those." >/dev/tty
-  local azure_env=""
+  local azure_env="" env_rg
   while [ -z "$azure_env" ]; do
     printf "Environment name: " >/dev/tty
     read -r azure_env </dev/tty
@@ -2229,8 +2230,13 @@ deploy_azure() {
     elif [[ ! "$azure_env" =~ ^[a-z0-9]+$ ]]; then
       printf "Environment name must be lowercase letters and numbers only (the state storage account name can't contain anything else): " >/dev/tty
       azure_env=""
-    elif azure_env_deployed "ekai-saas-${azure_env}" "$azure_env"; then
-      warn "Resource group \"ekai-saas-${azure_env}\" already holds Ekai env \"${azure_env}\" from an earlier run. If it's yours, Ctrl-C and re-run install.sh to pick up the \"retry that deploy\" prompt instead; otherwise pick a different name." >/dev/tty
+    elif ! env_rg=$(azure_env_group "$azure_env"); then
+      die "Couldn't look for an earlier deploy of \"${azure_env}\" in subscription ${azure_subscription_id} — is az logged in to it?"
+    elif [ -n "$env_rg" ]; then
+      warn "Resource group \"${env_rg}\" already holds Ekai env \"${azure_env}\" from an earlier run. If it's yours, Ctrl-C and re-run install.sh to pick up the \"retry that deploy\" prompt instead; otherwise pick a different name." >/dev/tty
+      azure_env=""
+    elif [ "$(az storage account check-name --name "ekaiterraform${azure_env}" --subscription "$azure_subscription_id" --query nameAvailable -o tsv 2>/dev/null)" = "false" ]; then
+      warn "The Terraform state storage account name \"ekaiterraform${azure_env}\" is already taken outside this subscription (storage account names are unique across all of Azure), so the deploy would fail — pick a different name." >/dev/tty
       azure_env=""
     fi
   done
