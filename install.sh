@@ -2149,13 +2149,19 @@ azure_env_group() {
 # shared_resource_group settings. Sets the caller's locals (declared there):
 #   azure_resource_group          the group's name
 #   azure_shared_resource_group   true when it already holds other resources
+# $2 = n: take ekai-saas-<env> without asking, unless it's already in use.
 ask_azure_resource_group() {
-  local env="$1" rg="" exists resources count names
-  echo "" >/dev/tty
-  info "Everything Ekai deploys goes in one resource group. Press Enter to have a new one created, or give the name of one you already have." >/dev/tty
+  local env="$1" ask="${2:-y}" rg="" exists resources count names
+  if [ "$ask" = y ]; then
+    echo "" >/dev/tty
+    info "Everything Ekai deploys goes in one resource group. Press Enter to have a new one created, or give the name of one you already have." >/dev/tty
+  fi
   while :; do
-    printf "Resource group [ekai-saas-%s]: " "$env" >/dev/tty
-    read -r rg </dev/tty
+    if [ "$ask" = y ]; then
+      printf "Resource group [ekai-saas-%s]: " "$env" >/dev/tty
+      read_answer rg "Resource group" ""
+    fi
+    ask=y
     rg="${rg:-ekai-saas-${env}}"
     if [[ ! "$rg" =~ ^[-A-Za-z0-9._()]{0,89}[-A-Za-z0-9_()]$ ]]; then
       warn "\"${rg}\" isn't a resource group name: letters, digits and - _ . ( ), up to 90, not ending in a period." >/dev/tty
@@ -2184,6 +2190,7 @@ ask_azure_resource_group() {
       azure_shared_resource_group=true
       break
     fi
+    [ "$ASSUME_YES" -eq 1 ] && no_default "Resource group (${rg} is in use)"
   done
   azure_resource_group="$rg"
 }
@@ -2412,11 +2419,15 @@ deploy_azure() {
     fi
   done
 
-  local azure_resource_group="" azure_shared_resource_group=false
-  ask_azure_resource_group "$azure_env"
-
-  local azure_network_json=""
-  ask_azure_network "$azure_region"
+  # The resource group and VNet questions only for those who want them: the
+  # default is a new resource group ekai-saas-<env> and a VNet of Ekai's own.
+  local azure_resource_group="" azure_shared_resource_group=false azure_network_json="" advanced=n
+  echo "" >/dev/tty
+  ask_yes_no "Advanced network options (your own resource group or VNet)?" n && advanced=y
+  ask_azure_resource_group "$azure_env" "$advanced"
+  if [ "$advanced" = y ]; then
+    ask_azure_network "$azure_region"
+  fi
 
   echo "" >/dev/tty
   info "dns_zone is the domain (or subdomain) you control DNS for — Ekai creates an Azure DNS zone under it, which you'll delegate to Azure's nameservers at your registrar afterward." >/dev/tty
