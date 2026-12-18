@@ -44,6 +44,7 @@ CONFIG_FILE=""
 PREFLIGHT_ONLY=0
 ASSUME_YES=0
 REPO_VERSION=""
+DEPLOY_TOKEN="" # set once the browser login has run
 # A function, so "$@" is still the original arguments for the re-exec below.
 parse_args() {
   while [ $# -gt 0 ]; do
@@ -1292,6 +1293,7 @@ deploy_gcp() {
   ask_required gcp_project_id "GCP project ID"
 
   check_gcp_permissions "$gcp_project_id"
+  ask_next_step
 
   printf "GCP region [us-east1]: " >/dev/tty
   local gcp_region
@@ -1380,6 +1382,8 @@ deploy_gcp_run() {
   local gcp_project_id="$1"
   local gcp_env="$2"
   local gcp_dns_zone="$3"
+
+  preflight_gate "$GCP_DEPLOY_DIR" "$gcp_env"
 
   echo ""
   info "Ready to deploy to GCP project ${gcp_project_id} (env=${gcp_env})."
@@ -1574,6 +1578,92 @@ report_aws_azure_style_result() {
   echo ""
 }
 
+# ── Preflight before the deploy ───────────────────────────────────────────────
+# What to do once the settings are written: "preflight" (run the Terraform
+# repo's read-only checks, then offer the deploy) or "deploy" (straight to
+# self-deploy.sh, as before; it runs the same checks first and stops if they
+# fail). Asked right after the subscription or project is chosen; acted on by
+# preflight_gate in deploy_<cloud>_run. The resume paths in main never ask,
+# so they deploy as before.
+NEXT_STEP="deploy"
+ask_next_step() {
+  local choice
+  # --yes, --preflight, or no terminal on stdin: check first, no question.
+  if [ "$PREFLIGHT_ONLY" -eq 1 ] || [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+    NEXT_STEP="preflight"
+    return 0
+  fi
+  echo "" >/dev/tty
+  echo "${bold}What next?${reset}" >/dev/tty
+  echo "  1) Run preflight check first (verify quota, zones, permissions, names; creates nothing)" >/dev/tty
+  echo "  2) Deploy now" >/dev/tty
+  while :; do
+    printf "Choice [1]: " >/dev/tty
+    read -r choice </dev/tty
+    case "${choice:-1}" in
+      1) NEXT_STEP="preflight"; return 0 ;;
+      2) NEXT_STEP="deploy"; return 0 ;;
+    esac
+  done
+}
+
+# preflight_gate <deploy dir> <env> [<extra check>]: with NEXT_STEP=preflight,
+# runs the repo's scripts/preflight.sh <env> and <extra check> <env> (a
+# function returning 1 on a problem), then:
+#   --preflight            exits with the result
+#   --yes / no terminal    goes on to the deploy only if everything passed
+#   otherwise              asks: deploy now (passed), or re-run / deploy
+#                          anyway / quit (failed)
+preflight_gate() {
+  local dir="$1" env="$2" extra="${3:-}" rc answer
+  [ "$NEXT_STEP" = "preflight" ] || return 0
+  while :; do
+    rc=0
+    echo ""
+    if [ -f "${dir}/scripts/preflight.sh" ]; then
+      (cd "$dir" && ./scripts/preflight.sh "$env") || rc=$?
+    else
+      error "${dir} has no scripts/preflight.sh, so it's an older copy. Move it somewhere else and re-run to download a current one."
+      rc=1
+    fi
+    if [ -n "$extra" ]; then
+      echo ""
+      "$extra" "$env" || { [ "$rc" -ne 0 ] || rc=1; }
+    fi
+    echo ""
+    if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
+      if [ "$rc" -eq 0 ]; then
+        success "All checks passed. Nothing was created."
+      else
+        error "Preflight failed: fix what's marked ✗ above. Nothing was created."
+      fi
+      exit "$rc"
+    fi
+    if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+      [ "$rc" -eq 0 ] || die "Preflight failed: fix what's marked ✗ above and re-run. Nothing was deployed."
+      success "All checks passed."
+      return 0
+    fi
+    if [ "$rc" -eq 0 ]; then
+      ask_yes_no "Preflight passed. Deploy now?" y && return 0
+      info "Not deploying. The settings are in ${dir}/env/; re-run install.sh when you're ready."
+      exit 0
+    fi
+    while :; do
+      printf "Fix and re-run preflight [r], deploy anyway [d], or quit [q]? [q]: " >/dev/tty
+      read -r answer </dev/tty
+      case "${answer:-q}" in
+        r | R) continue 2 ;;
+        d | D)
+          warn "Deploying although preflight failed."
+          return 0
+          ;;
+        q | Q) exit 1 ;;
+      esac
+    done
+  done
+}
+
 # Shared across all three deploy_<cloud> functions: if tfvars_file already
 # exists, ask whether to keep it (calling the cloud's own *_run resume
 # function with the given args and signaling the caller to `return`) or
@@ -1707,6 +1797,7 @@ deploy_aws() {
   echo "" >/dev/tty
   info "Checking AWS credentials/permissions…" >/dev/tty
   check_aws_permissions
+  ask_next_step
 
   printf "AWS region [us-east-1]: " >/dev/tty
   local aws_region
@@ -1785,6 +1876,8 @@ deploy_aws() {
 deploy_aws_run() {
   local aws_env="$1"
   local aws_dns_zone="$2"
+
+  preflight_gate "$AWS_DEPLOY_DIR" "$aws_env"
 
   echo ""
   info "Ready to deploy to AWS (env=${aws_env})."
@@ -2356,6 +2449,168 @@ azure_settings_path() {
   esac
 }
 
+# ── Azure: settings file (--config) ──────────────────────────────────────────
+# Quick setup asks the questions; a settings file already has the answers.
+# Prints quick or config.
+ask_azure_setup_mode() {
+  local choice
+  echo "" >/dev/tty
+  echo "${bold}How do you want to set up the deployment?${reset}" >/dev/tty
+  echo "  1) Quick setup — answer a few questions" >/dev/tty
+  echo "  2) Use a settings file you already have (the JSON in terraform-azurerm-ekai's env/<env>.tfvars.json)" >/dev/tty
+  printf "Choice [1]: " >/dev/tty
+  read_answer choice "Setup" ""
+  case "${choice:-1}" in
+    1) echo "quick" ;;
+    2) echo "config" ;;
+    *) die "Invalid choice: $choice" ;;
+  esac
+}
+
+# azure_config_check_json <file>: the file is readable JSON holding an object.
+# Before the download, so a typo in the path or the JSON fails fast.
+azure_config_check_json() {
+  local file="$1" err
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    die "Settings file ${file} doesn't exist or can't be read."
+  fi
+  if ! err=$(jq -e 'type == "object"' "$file" 2>&1 >/dev/null); then
+    [ -n "$err" ] && die "Settings file ${file} isn't valid JSON: ${err}"
+    die "Settings file ${file} has to hold one JSON object: { \"subscription_id\": ..., ... }"
+  fi
+}
+
+# azure_variable_types <variables.tf>: "<name> <kind> <element>" per variable,
+# from its type: kind is string, bool, number, array, object or any; element
+# is "string" for list(string)/set(string)/map(string), "-" otherwise.
+# Relies on terraform fmt's two-space indent for a variable's own attributes.
+azure_variable_types() {
+  awk '
+    /^variable "/ { n = $2; gsub(/"/, "", n); next }
+    n != "" && /^  type[ \t]*=/ {
+      t = $0; sub(/^  type[ \t]*=[ \t]*/, "", t); gsub(/[ \t]/, "", t)
+      kind = "any"; el = "-"
+      if (t == "string" || t == "bool" || t == "number") kind = t
+      else if (t ~ /^(list|set|tuple)\(/) kind = "array"
+      else if (t ~ /^(map|object)\(/) kind = "object"
+      if (t ~ /^(list|set|map)\(string\)$/) el = "string"
+      print n, kind, el
+      n = ""
+    }
+  ' "$1"
+}
+
+# azure_config_validate <file> <variables.tf>: the checks Terraform would
+# make on types, plus the required settings and placeholders, with errors
+# that name the setting. Terraform's own validations run in preflight.sh.
+azure_config_validate() {
+  local file="$1" vars_tf="$2" types required problems unknown line
+  # The variables without a default: the same rule as the Terraform repo's
+  # scripts/lib/config.sh (cfg_required).
+  required=$(awk '
+    /^variable "/ { n = $2; gsub(/"/, "", n); names[++c] = n; next }
+    /^[ \t]*default[ \t]*=/ { def[c] = 1 }
+    END { for (i = 1; i <= c; i++) if (!def[i]) print names[i] }
+  ' "$vars_tf" | jq -R . | jq -s .)
+  types=$(azure_variable_types "$vars_tf" | jq -R 'split(" ") | {key: .[0], value: {kind: .[1], el: .[2]}}' | jq -s from_entries)
+  problems=$(jq -r --argjson required "$required" --argjson types "$types" '
+    def kind: if type == "boolean" then "bool" elif type == "string" or type == "number" or type == "array" or type == "object" or type == "null" then type else "?" end;
+    def want($k): {string: "a string", bool: "true or false (no quotes)", number: "a number (no quotes)", array: "a list [ ... ]", object: "an object { ... }"}[$k];
+    . as $cfg
+    | ($required[] | select(($cfg[.] // null) == null) | "missing \"\(.)\", which has no default")
+    , ($types | to_entries[] | .key as $k | .value as $t | select($cfg | has($k)) | $cfg[$k] as $v
+        | if ($v | kind) == "null" or $t.kind == "any" then empty
+          elif ($v | kind) != $t.kind then "\"\($k)\" has to be \(want($t.kind)), not \($v | tojson)"
+          elif $t.el == "string" and ([$v[] | select(type != "string")] | length) > 0 then
+            "every value in \"\($k)\" has to be a string in quotes, e.g. \(if $t.kind == "array" then "[\"1\", \"2\", \"3\"]" else "{\"KEY\": \"value\"}" end)"
+          else empty end)
+    , (.env_name | strings | select(test("^[a-z0-9]{1,11}$") | not)
+        | "\"env_name\" has to be lowercase letters and digits, 11 at most (it names the state storage account ekaiterraform<env_name>), not \(tojson)")
+    , (.env_name | select(. == "customer") | "\"env_name\" can'"'"'t be \"customer\": that'"'"'s the name of the template")
+    , (if (.tls.source // "letsencrypt") == "letsencrypt" and ((.acme_email // "") == "") then
+        "missing \"acme_email\": Let'"'"'s Encrypt (tls.source \"letsencrypt\", the default) needs an email address" else empty end)
+    , ([paths(type == "string" and contains("REPLACE_ME"))] | map(map(tostring) | join(".")) | select(length > 0)
+        | "still a REPLACE_ME placeholder: \(join(", "))")
+  ' "$file")
+  if [ -n "$problems" ]; then
+    error "Settings file ${file} can't be used:"
+    while IFS= read -r line; do echo "  - ${line}" >&2; done <<<"$problems"
+    exit 1
+  fi
+  unknown=$(jq -r --argjson types "$types" 'keys[] | . as $k | select($types | has($k) | not)' "$file" | paste -sd, - | sed 's/,/, /g')
+  [ -z "$unknown" ] || warn "Settings Terraform doesn't know, ignored (typos?): ${unknown}"
+  return 0
+}
+
+# azure_install_settings <file> <env>: copies a checked settings file to
+# env/<env>.tfvars.json, mode 600, through a temp file so a half-written copy
+# never sits there. A different file already there is kept as .replaced.
+azure_install_settings() {
+  local src="$1" env="$2" dir="${AZURE_DEPLOY_DIR}/env" dest tmp
+  dest="${dir}/${env}.tfvars.json"
+  mkdir -p "$dir"
+  tmp=$(umask 077 && mktemp "${dir}/.${env}.tfvars.json.XXXXXX")
+  if ! jq . "$src" >"$tmp"; then
+    rm -f "$tmp"
+    die "Couldn't copy ${src} to ${dest}."
+  fi
+  chmod 600 "$tmp"
+  if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    info "${dest} already has these settings."
+    return 0
+  fi
+  if [ -f "$dest" ]; then
+    warn "${dest} already exists with other settings."
+    if ! ask_yes_no "Replace it with ${src}? (The old one is kept as ${dest}.replaced.)" y; then
+      rm -f "$tmp"
+      die "Kept ${dest}; nothing was changed."
+    fi
+    mv -f "$dest" "${dest}.replaced"
+  fi
+  # Terraform's scripts refuse to run with both formats for one env.
+  if [ -f "${dir}/${env}.tfvars" ]; then
+    mv -f "${dir}/${env}.tfvars" "${dir}/${env}.tfvars.replaced"
+    info "Moved the older ${dir}/${env}.tfvars to ${dir}/${env}.tfvars.replaced."
+  fi
+  mv -f "$tmp" "$dest"
+  success "${dest} written"
+}
+
+# azure_settings_add_token <env>: settings written by --preflight, or a
+# settings file, may lack the deploy token and the licensing portal settings
+# quick setup writes. Adds what's missing (values already there win), logging
+# in through the browser for the token if this run hasn't yet.
+azure_settings_add_token() {
+  local file="${AZURE_DEPLOY_DIR}/env/$1.tfvars.json" tmp token_output
+  [ -f "$file" ] || return 0
+  if [ -z "$(jq -r '.secret_value_overrides.EKAI_DEPLOY_TOKEN // empty' "$file")" ] && [ -z "$DEPLOY_TOKEN" ]; then
+    info "The settings have no Ekai deploy token yet: log in to get one."
+    token_output=$(get_token_via_browser)
+    DEPLOY_TOKEN=$(printf '%s' "$token_output" | head -1)
+    success "Deploy token received"
+  fi
+  tmp=$(umask 077 && mktemp "${file%/*}/.$1.tfvars.json.XXXXXX")
+  # The token goes to jq through the environment, not its command line.
+  if ! EKAI_TOKEN="$DEPLOY_TOKEN" jq --arg portal "$PORTAL_URL" '
+      (.secret_value_overrides // {}) as $o
+      | .secret_value_overrides = (
+        {EKAI_LICENSING_PORTAL_URL: $portal, SKIP_CLOUDWATCH: "true"}
+        + (if $o | has("EMAIL_PROVIDER") or has("SENDGRID_API_KEY") or has("AWS_SES_FROM_EMAIL")
+           then {} else {EMAIL_PROVIDER: "licensing"} end)
+        + $o
+        + (if ($o.EKAI_DEPLOY_TOKEN // "") == "" then {EKAI_DEPLOY_TOKEN: env.EKAI_TOKEN} else {} end))' "$file" >"$tmp"; then
+    rm -f "$tmp"
+    die "Couldn't add the deploy token to ${file}."
+  fi
+  chmod 600 "$tmp"
+  if cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" "$file"
+  fi
+}
+
 # Entra directory roles that may create app registrations, and (all but
 # Application Developer) reset the credential of one they don't own.
 ENTRA_APP_ROLES="9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3 158c047a-c907-4556-b7ef-446551a6b5f7 62e90394-69f5-4237-9190-012177145e10"
@@ -2508,6 +2763,24 @@ EOT
   fi
 }
 
+# deploy_azure_from_config <file>: --config, or quick setup's "settings file"
+# choice. The file stands in for every question deploy_azure asks.
+deploy_azure_from_config() {
+  local file="$1" env dns_zone
+  azure_config_check_json "$file"
+  download_cloud_repo azure "$AZURE_DEPLOY_DIR"
+  if [ ! -f "${AZURE_DEPLOY_DIR}/scripts/lib/config.sh" ]; then
+    die "${AZURE_DEPLOY_DIR} is an older copy of terraform-azurerm-ekai than this installer needs. Move it somewhere else (keep it if it holds an earlier deployment: settings in env/, credentials in .self-deploy/) and re-run to download a current one."
+  fi
+  azure_config_validate "$file" "${AZURE_DEPLOY_DIR}/examples/self-deploy/root/variables.tf"
+  success "Settings file ${file} looks right"
+  env=$(jq -r '.env_name' "$file")
+  dns_zone=$(jq -r '.dns_zone' "$file")
+  ask_next_step
+  azure_install_settings "$file" "$env"
+  deploy_azure_run "$env" "$dns_zone"
+}
+
 deploy_azure() {
   local token="$1"
 
@@ -2520,6 +2793,7 @@ deploy_azure() {
     warn "\"${azure_subscription_id}\" doesn't look like a subscription ID (expected a GUID, e.g. 00000000-0000-0000-0000-000000000000) — check for typos." >/dev/tty
     azure_subscription_id=""
   done
+  ask_next_step
 
   printf "Azure region [northeurope]: " >/dev/tty
   local azure_region
@@ -2643,7 +2917,8 @@ deploy_azure() {
   # command line, which other users on the machine can read (ps).
   local overrides
   overrides=$(EKAI_TOKEN="$token" jq -n --arg portal "$PORTAL_URL" --arg provider "$email_provider" \
-    '{EKAI_DEPLOY_TOKEN: env.EKAI_TOKEN, EKAI_LICENSING_PORTAL_URL: $portal, SKIP_CLOUDWATCH: "true", EMAIL_PROVIDER: $provider}')
+    '(if env.EKAI_TOKEN == "" then {} else {EKAI_DEPLOY_TOKEN: env.EKAI_TOKEN} end)
+     + {EKAI_LICENSING_PORTAL_URL: $portal, SKIP_CLOUDWATCH: "true", EMAIL_PROVIDER: $provider}')
   case "$email_provider" in
     sendgrid)
       overrides=$(SENDGRID_KEY="$sendgrid_api_key" jq --arg from "$sendgrid_from_email" \
@@ -2689,6 +2964,9 @@ deploy_azure() {
 deploy_azure_run() {
   local azure_env="$1"
   local azure_dns_zone="$2"
+
+  preflight_gate "$AZURE_DEPLOY_DIR" "$azure_env" check_azure_permissions
+  azure_settings_add_token "$azure_env"
 
   echo ""
   info "Ready to deploy to Azure (env=${azure_env})."
@@ -2766,6 +3044,16 @@ main() {
   echo "────────────────────"
   echo ""
 
+  # A settings file answers every question: straight to the Azure deploy.
+  if [ -n "$CONFIG_FILE" ]; then
+    if check_cloud_cli azure && check_azure_prereqs; then
+      deploy_azure_from_config "$CONFIG_FILE"
+      return
+    fi
+    echo ""
+    die "One or more Azure prerequisites are missing. Fix the issues above and re-run."
+  fi
+
   # Check for leftover artifacts from a previous GCP deploy run before asking
   # anything else — resuming skips straight past the docker/cloud choice and
   # every prompt in deploy_gcp, since all of that is already answered in the
@@ -2774,7 +3062,7 @@ main() {
   # logs and knows better than any local-file heuristic could.
   local partial_env
   partial_env=$(detect_partial_deploy "$GCP_DEPLOY_DIR" "-deployer-key.json")
-  if [ -n "$partial_env" ]; then
+  if [ -n "$partial_env" ] && [ "$PREFLIGHT_ONLY" -eq 0 ]; then
     echo "" >/dev/tty
     warn "Found previous run artifacts for GCP env '${partial_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
@@ -2807,7 +3095,7 @@ main() {
   # still provider-specific.
   local partial_aws_env
   partial_aws_env=$(detect_partial_deploy "$AWS_DEPLOY_DIR" "-generated-secrets.txt")
-  if [ -n "$partial_aws_env" ]; then
+  if [ -n "$partial_aws_env" ] && [ "$PREFLIGHT_ONLY" -eq 0 ]; then
     echo "" >/dev/tty
     warn "Found previous run artifacts for AWS env '${partial_aws_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
@@ -2840,7 +3128,7 @@ main() {
   # detect_partial_deploy's AWS-shaped call works unchanged here too.
   local partial_azure_env
   partial_azure_env=$(detect_partial_deploy "$AZURE_DEPLOY_DIR" "-generated-secrets.txt")
-  if [ -n "$partial_azure_env" ]; then
+  if [ -n "$partial_azure_env" ] && [ "$PREFLIGHT_ONLY" -eq 0 ]; then
     echo "" >/dev/tty
     warn "Found previous run artifacts for Azure env '${partial_azure_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
@@ -2871,8 +3159,9 @@ main() {
   local deploy_type
   deploy_type=$(ask_deployment_type)
 
-  local token_output token user_email
+  local token_output token="" user_email
   if [ "$deploy_type" = "local" ]; then
+    [ "$PREFLIGHT_ONLY" -eq 0 ] || die "--preflight checks a cloud deployment; there's nothing to check for a local one."
     local is_rerun=0
     if local_install_exists; then
       warn "A local Ekai deployment already exists on this machine."
@@ -2893,13 +3182,26 @@ main() {
     success "Deploy token received"
     deploy_local "$token" "$user_email" "$is_rerun"
   else
-    token_output=$(get_token_via_browser)
-    token=$(printf '%s' "$token_output" | head -1)
-    user_email=$(printf '%s' "$token_output" | tail -1)
-    success "Deploy token received"
+    # --preflight needs no token for Azure, whose settings get it at deploy
+    # time (azure_settings_add_token); the AWS and GCP settings need it.
+    local provider=""
+    if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
+      provider=$(ask_cloud_provider) || exit 1
+    fi
+    if [ "$provider" != "azure" ]; then
+      token_output=$(get_token_via_browser)
+      token=$(printf '%s' "$token_output" | head -1)
+      user_email=$(printf '%s' "$token_output" | tail -1)
+      DEPLOY_TOKEN="$token"
+      success "Deploy token received"
+    fi
 
-    local provider
-    provider=$(ask_cloud_provider)
+    if [ -z "$provider" ]; then
+      provider=$(ask_cloud_provider) || exit 1
+    fi
+    if [ "$PREFLIGHT_ONLY" -eq 1 ] && [ "$provider" = "other" ]; then
+      die "--preflight checks an AWS, Azure or GCP deployment."
+    fi
 
     if [ "$provider" = "other" ]; then
       deploy_cloud "$token" "other"
@@ -2922,7 +3224,15 @@ main() {
       fi
     elif [ "$provider" = "azure" ]; then
       if check_cloud_cli "$provider" && check_azure_prereqs; then
-        deploy_azure "$token"
+        local setup_mode config_file
+        setup_mode=$(ask_azure_setup_mode) || exit 1
+        if [ "$setup_mode" = "config" ]; then
+          printf "Settings file: " >/dev/tty
+          read_answer config_file "Settings file"
+          deploy_azure_from_config "$config_file"
+        else
+          deploy_azure "$token"
+        fi
       else
         echo ""
         die "One or more Azure prerequisites are missing. Fix the issues above and re-run."
