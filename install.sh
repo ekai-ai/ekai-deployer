@@ -3141,6 +3141,9 @@ main() {
           else
             resume_dns_zone=$(grep -E '^dns_zone[[:space:]]*=' "${tfvars_dir}/${partial_azure_env}.tfvars" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
           fi
+          # The earlier run only got past self-deploy.sh's preflight if it
+          # passed, so a retry doesn't run it again.
+          PREFLIGHT_DONE_ENV="$partial_azure_env"
           deploy_azure_run "$partial_azure_env" "$resume_dns_zone"
           return
         else
