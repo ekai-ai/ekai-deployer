@@ -1586,6 +1586,7 @@ report_aws_azure_style_result() {
 # preflight_gate in deploy_<cloud>_run. The resume paths in main never ask,
 # so they deploy as before.
 NEXT_STEP="deploy"
+PREFLIGHT_DONE_ENV="" # set by preflight_gate once preflight ran and the user chose to deploy
 ask_next_step() {
   local choice
   # --yes, --preflight, or no terminal on stdin: check first, no question.
@@ -1642,10 +1643,14 @@ preflight_gate() {
     if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
       [ "$rc" -eq 0 ] || die "Preflight failed: fix what's marked ✗ above and re-run. Nothing was deployed."
       success "All checks passed."
+      PREFLIGHT_DONE_ENV="$env"
       return 0
     fi
     if [ "$rc" -eq 0 ]; then
-      ask_yes_no "Preflight passed. Deploy now?" y && return 0
+      if ask_yes_no "Preflight passed. Deploy now?" y; then
+        PREFLIGHT_DONE_ENV="$env"
+        return 0
+      fi
       info "Not deploying. The settings are in ${dir}/env/; re-run install.sh when you're ready."
       exit 0
     fi
@@ -1656,6 +1661,7 @@ preflight_gate() {
         r | R) continue 2 ;;
         d | D)
           warn "Deploying although preflight failed."
+          PREFLIGHT_DONE_ENV="$env"
           return 0
           ;;
         q | Q) exit 1 ;;
@@ -2979,7 +2985,7 @@ deploy_azure_run() {
   #
   # >/dev/tty: self-deploy.sh has no tty redirects of its own -- same reason
   # as the AWS path's call below.
-  ( cd "$AZURE_DEPLOY_DIR" && ./scripts/self-deploy.sh --skip-dns-wait "$azure_env" ) >/dev/tty
+  ( cd "$AZURE_DEPLOY_DIR" && EKAI_PREFLIGHT_DONE="$PREFLIGHT_DONE_ENV" ./scripts/self-deploy.sh --skip-dns-wait "$azure_env" ) >/dev/tty
 
   report_aws_azure_style_result "$AZURE_DEPLOY_DIR" "$azure_env" "$azure_dns_zone" "dns_zone_name_servers" "1" || return 1
 
