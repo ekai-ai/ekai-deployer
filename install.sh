@@ -123,18 +123,15 @@ cloud_repo_segment() {
     *)     echo "$1" ;;
   esac
 }
-cloud_repo_tarball_url() {
-  echo "https://github.com/ekai-ai/terraform-$(cloud_repo_segment "$1")-ekai/archive/refs/heads/main.tar.gz"
+cloud_repo_name() {
+  echo "terraform-$(cloud_repo_segment "$1")-ekai"
 }
 cloud_deploy_dir() {
   echo "terraform-$(cloud_repo_segment "$1")-ekai" # relative to cwd, downloaded below
 }
 
-GCP_REPO_TARBALL_URL=$(cloud_repo_tarball_url gcp)
 GCP_DEPLOY_DIR=$(cloud_deploy_dir gcp)
-AWS_REPO_TARBALL_URL=$(cloud_repo_tarball_url aws)
 AWS_DEPLOY_DIR=$(cloud_deploy_dir aws)
-AZURE_REPO_TARBALL_URL=$(cloud_repo_tarball_url azure)
 AZURE_DEPLOY_DIR=$(cloud_deploy_dir azure)
 
 # When run via `curl ... | bash`, this script's own stdin is a pipe, not a
@@ -376,6 +373,89 @@ read_answer() {
     return 0
   fi
   read -r "${1?}" </dev/tty
+}
+
+# ── Downloading the Terraform repos ───────────────────────────────────────────
+# Clouds whose Terraform repo publishes GitHub releases; the others are
+# downloaded from main unless --version names a tag.
+RELEASED_CLOUDS="azure"
+
+# repo_ref <cloud>: the git ref to download, "tags/<tag>" or "heads/main".
+# Called in $(...): messages go to stderr, and a die only ends the
+# subshell, so callers add || exit 1.
+repo_ref() {
+  local repo body headers code tag="" reset_at resets
+  repo=$(cloud_repo_name "$1")
+  if [ "$REPO_VERSION" = "main" ]; then
+    echo "heads/main"
+    return 0
+  elif [ -n "$REPO_VERSION" ]; then
+    echo "tags/${REPO_VERSION}"
+    return 0
+  elif [[ " ${RELEASED_CLOUDS} " != *" $1 "* ]]; then
+    echo "heads/main"
+    return 0
+  fi
+  body=$(mktemp)
+  headers=$(mktemp)
+  code=$(curl -sS -o "$body" -D "$headers" -w '%{http_code}' -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/ekai-ai/${repo}/releases/latest") || code=000
+  case "$code" in
+    200)
+      tag=$(jq -r '.tag_name // empty' "$body" 2>/dev/null || true)
+      ;;
+    404)
+      warn "${repo} has no release yet; downloading its main branch instead." >&2
+      tag="main"
+      ;;
+    403 | 429)
+      if grep -qi 'rate limit' "$body"; then
+        reset_at=$(tr -d '\r' <"$headers" | grep -i '^x-ratelimit-reset:' | head -1 | sed 's/^[^:]*: *//' || true)
+        resets=""
+        [[ "$reset_at" =~ ^[0-9]+$ ]] && resets=" It resets in about $(((reset_at - $(date +%s) + 59) / 60)) minutes."
+        rm -f "$body" "$headers"
+        die "GitHub's limit on anonymous API requests (60 an hour per IP address) is used up, so the latest ${repo} release can't be looked up.${resets} Wait, or name the release with --version <tag> (see https://github.com/ekai-ai/${repo}/releases)."
+      fi
+      ;;
+  esac
+  rm -f "$body" "$headers"
+  case "$tag" in
+    "")
+      [ "$code" = "000" ] && die "Couldn't reach api.github.com to look up the latest ${repo} release. Check this machine's connection, or name the release with --version <tag>."
+      die "Couldn't look up the latest ${repo} release (api.github.com answered HTTP ${code}). Name the release with --version <tag> instead."
+      ;;
+    main) echo "heads/main" ;;
+    *) echo "tags/${tag}" ;;
+  esac
+}
+
+# download_cloud_repo <cloud> <dir>: downloads the cloud's Terraform repo into
+# <dir>, at --version or the latest release (repo_ref). An existing <dir> is
+# reused as-is; the ref it was downloaded at is kept in <dir>/.ekai-ref.
+download_cloud_repo() {
+  local cloud="$1" dir="$2" repo ref have tarball
+  repo=$(cloud_repo_name "$cloud")
+  if [ -d "$dir" ]; then
+    warn "${dir} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
+    have=$(cat "${dir}/.ekai-ref" 2>/dev/null || true)
+    if [ -n "$REPO_VERSION" ] && [ "${have#*/}" != "$REPO_VERSION" ]; then
+      [ -n "$have" ] && have="${have#*/}" || have="an unknown version"
+      warn "It was downloaded at ${have}, not --version ${REPO_VERSION}. Move it away and re-run to download ${REPO_VERSION}."
+    fi
+    return 0
+  fi
+  ref=$(repo_ref "$cloud") || exit 1
+  info "Downloading ${repo} (${ref#*/})…"
+  tarball=$(mktemp)
+  if ! curl -fsSL "https://github.com/ekai-ai/${repo}/archive/refs/${ref}.tar.gz" -o "$tarball"; then
+    rm -f "$tarball"
+    die "Couldn't download ${repo} ${ref#*/}. Check the name against https://github.com/ekai-ai/${repo}/releases."
+  fi
+  mkdir -p "$dir"
+  tar -xzf "$tarball" --strip-components=1 -C "$dir"
+  rm -f "$tarball"
+  echo "$ref" >"${dir}/.ekai-ref"
+  success "Downloaded ${repo} ${ref#*/}"
 }
 
 # Prompts for "<prompt>: " and keeps re-asking "<prompt> (required): " until
@@ -1249,18 +1329,7 @@ deploy_gcp() {
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
   ask_email_provider
 
-  if [ -d "$GCP_DEPLOY_DIR" ]; then
-    warn "${GCP_DEPLOY_DIR} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
-  else
-    info "Downloading terraform-google-ekai…"
-    local tarball
-    tarball=$(mktemp)
-    curl -fsSL "$GCP_REPO_TARBALL_URL" -o "$tarball"
-    mkdir -p "$GCP_DEPLOY_DIR"
-    tar -xzf "$tarball" --strip-components=1 -C "$GCP_DEPLOY_DIR"
-    rm -f "$tarball"
-    success "Downloaded terraform-google-ekai"
-  fi
+  download_cloud_repo gcp "$GCP_DEPLOY_DIR"
 
   local tfvars_dir="${GCP_DEPLOY_DIR}/env"
   local tfvars_file="${tfvars_dir}/${gcp_env}.tfvars"
@@ -1670,18 +1739,7 @@ deploy_aws() {
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
   ask_email_provider
 
-  if [ -d "$AWS_DEPLOY_DIR" ]; then
-    warn "${AWS_DEPLOY_DIR} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
-  else
-    info "Downloading terraform-aws-ekai…"
-    local tarball
-    tarball=$(mktemp)
-    curl -fsSL "$AWS_REPO_TARBALL_URL" -o "$tarball"
-    mkdir -p "$AWS_DEPLOY_DIR"
-    tar -xzf "$tarball" --strip-components=1 -C "$AWS_DEPLOY_DIR"
-    rm -f "$tarball"
-    success "Downloaded terraform-aws-ekai"
-  fi
+  download_cloud_repo aws "$AWS_DEPLOY_DIR"
 
   local tfvars_dir="${AWS_DEPLOY_DIR}/env"
   local tfvars_file="${tfvars_dir}/${aws_env}.tfvars"
@@ -2363,18 +2421,7 @@ deploy_azure() {
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
   ask_email_provider
 
-  if [ -d "$AZURE_DEPLOY_DIR" ]; then
-    warn "${AZURE_DEPLOY_DIR} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
-  else
-    info "Downloading terraform-azurerm-ekai…"
-    local tarball
-    tarball=$(mktemp)
-    curl -fsSL "$AZURE_REPO_TARBALL_URL" -o "$tarball"
-    mkdir -p "$AZURE_DEPLOY_DIR"
-    tar -xzf "$tarball" --strip-components=1 -C "$AZURE_DEPLOY_DIR"
-    rm -f "$tarball"
-    success "Downloaded terraform-azurerm-ekai"
-  fi
+  download_cloud_repo azure "$AZURE_DEPLOY_DIR"
   # The settings below are JSON with a `tls` setting, which a checkout from
   # before both were supported can't read.
   # A VNet or shared resource group answered above needs a checkout that
