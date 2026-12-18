@@ -2356,6 +2356,158 @@ azure_settings_path() {
   esac
 }
 
+# Entra directory roles that may create app registrations, and (all but
+# Application Developer) reset the credential of one they don't own.
+ENTRA_APP_ROLES="9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3 158c047a-c907-4556-b7ef-446551a6b5f7 62e90394-69f5-4237-9190-012177145e10"
+ENTRA_APP_DEVELOPER="cf1c38e5-3621-4004-a7cb-879624dced7c"
+
+# azure_allows <permissions JSON> <action>: whether the permissions, as the
+# Microsoft.Authorization/permissions API lists them (one entry per role
+# assignment, wildcards in both lists), allow <action>.
+azure_allows() {
+  jq -e --arg a "$2" '
+    def pat: ascii_downcase | gsub("\\."; "\\.") | gsub("\\*"; ".*") | "^" + . + "$";
+    def hit($x): . as $p | $x | test($p | pat);
+    ($a | ascii_downcase) as $x
+    | any(.[]; any(.actions[]; hit($x)) and all(.notActions[]; hit($x) | not))' <<<"$1" >/dev/null
+}
+
+# check_azure_permissions <env>: what the az login that runs self-deploy.sh
+# needs and doesn't have -- the Azure counterpart of check_gcp_permissions,
+# for what preflight.sh doesn't check: rights on the subscription and the
+# resource group (effective ones, from groups too, not just direct role
+# assignments), resource provider registration, and creating the deployer's
+# app registration. Prints each gap with the command that closes it; returns
+# 1 if there is one.
+check_azure_permissions() {
+  local settings="${AZURE_DEPLOY_DIR}/env/$1.tfvars.json"
+  local sub rg env shared purge account me_type me_name me_id sub_scope rg_scope
+  local sub_perms rg_perms rg_exists ns providers registered sp_name app_id create_apps roles role
+  local missing=() fixes=() sub_wide=0 needs_owner=0 skipped=0 action what scope line
+  echo "==> Permissions of your Azure login"
+  if [ ! -f "$settings" ]; then
+    warn "No ${settings} (an older settings format); skipping the permission check."
+    return 0
+  fi
+  sub=$(jq -r '.subscription_id' "$settings")
+  rg=$(jq -r '.resource_group_name' "$settings")
+  env=$(jq -r '.env_name' "$settings")
+  shared=$(jq -r '.shared_resource_group // false' "$settings")
+  purge=$(jq -r '.purge_vault_on_destroy // false' "$settings")
+  sub_scope="/subscriptions/${sub}"
+  rg_scope="${sub_scope}/resourceGroups/${rg}"
+
+  if ! account=$(az account show --subscription "$sub" --query '{type: user.type, name: user.name}' -o json 2>/dev/null); then
+    error "az isn't logged in to subscription ${sub}. Run: az login (then re-run)."
+    return 1
+  fi
+  me_type=$(jq -r '.type' <<<"$account")
+  me_name=$(jq -r '.name' <<<"$account")
+  if [ "$me_type" = "servicePrincipal" ]; then
+    me_id=$(az ad sp show --id "$me_name" --query id -o tsv 2>/dev/null || true)
+  else
+    me_id=$(az ad signed-in-user show --query id -o tsv 2>/dev/null || true)
+  fi
+  me_id="${me_id:-<your object ID>}"
+
+  # Rights in Azure RBAC. The resource group's list includes what's inherited
+  # from the subscription, and works before the group exists.
+  if sub_perms=$(az rest --method get --url "https://management.azure.com${sub_scope}/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" --query value -o json 2>/dev/null) &&
+    rg_perms=$(az rest --method get --url "https://management.azure.com${rg_scope}/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" --query value -o json 2>/dev/null); then
+    rg_exists=$(az group exists --name "$rg" --subscription "$sub" -o tsv 2>/dev/null || echo unknown)
+    # <scope> <action> <what it's for>
+    while IFS='|' read -r scope action what; do
+      [ -n "$action" ] || continue
+      if [ "$scope" = "sub" ]; then
+        azure_allows "$sub_perms" "$action" && continue
+        sub_wide=1
+      else
+        azure_allows "$rg_perms" "$action" && continue
+      fi
+      [[ "$action" == Microsoft.Authorization/* ]] || needs_owner=1
+      missing+=("${action} -- to ${what}")
+    done <<EOT
+$([ "$rg_exists" != "true" ] && echo "sub|Microsoft.Resources/subscriptions/resourceGroups/write|create resource group ${rg}")
+rg|Microsoft.Storage/storageAccounts/write|create the Terraform state storage account in ${rg}
+rg|Microsoft.Authorization/roleAssignments/write|give the deployer service principal its role on ${rg}
+$([ "$shared" = "true" ] && echo "rg|Microsoft.Authorization/roleDefinitions/write|create the deployer's custom role (shared_resource_group)")
+$([ "$purge" = "true" ] && echo "sub|Microsoft.Authorization/roleDefinitions/write|create the Key Vault purge role (purge_vault_on_destroy)")
+$([ "$purge" = "true" ] && echo "sub|Microsoft.Authorization/roleAssignments/write|give the deployer the Key Vault purge role (purge_vault_on_destroy)")
+EOT
+    if [ ${#missing[@]} -gt 0 ]; then
+      role="Owner"
+      [ "$needs_owner" -eq 0 ] && role="User Access Administrator"
+      scope="$rg_scope"
+      if [ "$sub_wide" -eq 1 ] || [ "$rg_exists" != "true" ]; then
+        scope="$sub_scope"
+      fi
+      fixes+=("Have an Owner of ${scope} give you ${role} there (PERMISSIONS.md, \"Bootstrapping identity\"):
+    az role assignment create --assignee-object-id ${me_id} --assignee-principal-type $([ "$me_type" = "servicePrincipal" ] && echo ServicePrincipal || echo User) --role \"${role}\" --scope ${scope}")
+    fi
+
+    # Resource providers self-deploy.sh registers, read from it so the list
+    # can't drift. Only an unregistered one needs the right to register it.
+    providers=$(sed -n '/^REQUIRED_PROVIDERS=(/,/^)/p' "${AZURE_DEPLOY_DIR}/scripts/self-deploy.sh" 2>/dev/null | grep -o '^ *Microsoft\.[A-Za-z]*' | tr -d ' ' || true)
+    if registered=$(az provider list --subscription "$sub" --query "[?registrationState=='Registered'].namespace" -o tsv 2>/dev/null); then
+      for ns in $providers; do
+        grep -qixF "$ns" <<<"$registered" && continue
+        azure_allows "$sub_perms" "${ns}/register/action" && continue
+        missing+=("${ns}/register/action -- ${ns} isn't registered in the subscription yet")
+        fixes+=("Have an Owner or Contributor of the subscription register ${ns}:
+    az provider register --namespace ${ns} --subscription ${sub}")
+      done
+    else
+      warn "Couldn't list the subscription's resource providers; skipping that check."
+      skipped=1
+    fi
+  else
+    warn "Couldn't read your Azure role assignments on ${sub}; skipping the role checks."
+    skipped=1
+  fi
+
+  # The deployer's app registration (az ad sp create-for-rbac), or resetting
+  # the credential of the one an earlier run created.
+  sp_name="ekai-terraform-${env}"
+  if [ "$me_type" = "servicePrincipal" ]; then
+    warn "Can't check from here whether ${me_name} may create app registrations: a service principal needs the Microsoft Graph application permission Application.ReadWrite.OwnedBy (or .All)."
+    skipped=1
+  elif ! app_id=$(az ad sp list --display-name "$sp_name" --query "[?displayName=='${sp_name}'] | [0].appId" -o tsv 2>/dev/null); then
+    warn "Couldn't look up ${sp_name} in Entra ID; skipping the app registration check."
+    skipped=1
+  else
+    roles=$(az rest --method get --url "https://graph.microsoft.com/v1.0/me/transitiveMemberOf/microsoft.graph.directoryRole?\$select=roleTemplateId" --query 'value[].roleTemplateId' -o tsv 2>/dev/null || true)
+    role=""
+    for line in $ENTRA_APP_ROLES; do grep -qixF "$line" <<<"$roles" && role="admin"; done
+    if [ -z "$app_id" ]; then
+      create_apps=$(az rest --method get --url "https://graph.microsoft.com/v1.0/policies/authorizationPolicy" --query 'defaultUserRolePermissions.allowedToCreateApps' -o tsv 2>/dev/null || true)
+      if [ "$create_apps" = "false" ] && [ -z "$role" ] && ! grep -qixF "$ENTRA_APP_DEVELOPER" <<<"$roles"; then
+        missing+=("creating app registrations -- self-deploy.sh creates ${sp_name}, and this tenant doesn't let users register applications")
+        fixes+=("Have an Entra ID admin give you the Application Developer role (Entra admin center > Roles and administrators), or allow users to register applications (User settings).")
+      elif [ -z "$create_apps" ] && [ -z "$role" ]; then
+        warn "Couldn't read whether this tenant lets users register applications. If it doesn't, creating ${sp_name} needs the Application Developer role."
+        skipped=1
+      fi
+    elif [ -z "$role" ] && ! az ad app owner list --id "$app_id" --query '[].id' -o tsv 2>/dev/null | grep -qixF "$me_id"; then
+      missing+=("resetting the credential of ${sp_name} -- an earlier run created it, and you aren't one of its owners")
+      fixes+=("Have one of its owners or an Application Administrator add you:
+    az ad app owner add --id ${app_id} --owner-object-id ${me_id}")
+    fi
+  fi
+
+  if [ ${#missing[@]} -gt 0 ]; then
+    error "Your Azure login (${me_name}) is missing what self-deploy.sh needs:"
+    for line in "${missing[@]}"; do echo "  ✗ ${line}" >&2; done
+    echo "To fix:" >&2
+    for line in "${fixes[@]}"; do echo "  - ${line}" >&2; done
+    return 1
+  fi
+  if [ "$skipped" -eq 1 ]; then
+    success "Your Azure login (${me_name}) lacks none of the rights that could be checked."
+  else
+    success "Your Azure login (${me_name}) has the rights self-deploy.sh needs."
+  fi
+}
+
 deploy_azure() {
   local token="$1"
 
