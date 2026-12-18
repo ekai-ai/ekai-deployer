@@ -4,16 +4,87 @@ set -euo pipefail
 # ──────────────────────────────────────────────────────────────────────────────
 # Ekai deployer
 # Usage: curl -fsSL https://raw.githubusercontent.com/ekai-ai/ekai-deployer/refs/heads/main/install.sh | bash
+#        curl -fsSL .../install.sh | bash -s -- [options]    (see --help)
 # ──────────────────────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<'EOF'
+Ekai deployer
+
+Usage: install.sh [options]
+
+With no options it asks what to deploy and where. Options:
+
+  --config <file>   Deploy to Azure from a settings file instead of answering
+                    questions: the JSON terraform-azurerm-ekai reads from
+                    env/<env>.tfvars.json. It is checked, then copied there.
+                    Relative file paths in it (tls.cert_file, tls.key_file)
+                    are relative to the terraform-azurerm-ekai folder.
+  --preflight       Check only: download the Terraform repo, write and check
+                    the settings, run its preflight checks and the permission
+                    check, print the report and exit (non-zero if anything
+                    failed). Creates nothing in the cloud.
+  --yes, -y         Don't ask: take the default for every question and
+                    confirmation, and stop with an error at a question that
+                    has no default. Runs the preflight checks first and
+                    deploys only if they pass. Doesn't install missing tools.
+                    With --config and --preflight it needs no terminal.
+  --version <tag>   Which release of the Terraform repo to download, e.g.
+                    v0.2.0, or "main". Default for Azure: the latest release
+                    (main while there is none); AWS and GCP: main.
+  -h, --help        Show this help.
+
+Examples:
+  install.sh --config ./prod.tfvars.json --preflight
+  install.sh --config ./prod.tfvars.json --yes --version v0.2.0
+EOF
+}
+
+CONFIG_FILE=""
+PREFLIGHT_ONLY=0
+ASSUME_YES=0
+REPO_VERSION=""
+# A function, so "$@" is still the original arguments for the re-exec below.
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --config | --version)
+        if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          echo "ERROR: $1 needs a value (see --help)." >&2
+          exit 2
+        fi
+        if [ "$1" = "--config" ]; then CONFIG_FILE="$2"; else REPO_VERSION="$2"; fi
+        shift 2
+        ;;
+      --config=*) CONFIG_FILE="${1#*=}"; shift ;;
+      --version=*) REPO_VERSION="${1#*=}"; shift ;;
+      --preflight) PREFLIGHT_ONLY=1; shift ;;
+      --yes | -y) ASSUME_YES=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *)
+        echo "ERROR: unknown option: $1 (see --help)." >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [ -n "$REPO_VERSION" ] && [[ ! "$REPO_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "ERROR: --version \"${REPO_VERSION}\" isn't a release tag like v0.2.0." >&2
+    exit 2
+  fi
+}
+parse_args "$@"
 
 # Everything below needs a real controlling terminal -- the re-exec further
 # down redirects from /dev/tty, and most of the script prompts for input via
 # `read ... < /dev/tty`. Fail fast with a clear message instead of letting
 # some read deep in the script die with a cryptic "/dev/tty: No such device
 # or address" when there's no terminal at all (CI, nohup, any other fully
-# non-interactive context).
-if ! { : < /dev/tty; } 2>/dev/null; then
-  echo "ERROR: this installer needs an interactive terminal (it prompts for input and redirects via /dev/tty) -- it can't run in a non-interactive context." >&2
+# non-interactive context). The one exception: --config --preflight --yes
+# asks nothing, so it can run in CI.
+HAVE_TTY=0
+{ : < /dev/tty; } 2>/dev/null && HAVE_TTY=1
+if [ "$HAVE_TTY" -eq 0 ] && ! { [ -n "$CONFIG_FILE" ] && [ "$PREFLIGHT_ONLY" -eq 1 ] && [ "$ASSUME_YES" -eq 1 ]; }; then
+  echo "ERROR: this installer needs an interactive terminal (it prompts for input and redirects via /dev/tty) -- it can't run in a non-interactive context. Only a check (--config <file> --preflight --yes) can run without one." >&2
   exit 1
 fi
 
@@ -79,7 +150,7 @@ AZURE_DEPLOY_DIR=$(cloud_deploy_dir azure)
 # than trying to recover the remainder of the current pipe, since bash may
 # have already buffered an unknown amount of this script's own source out
 # of it by this point.
-if [ ! -t 0 ] && [ -z "${EKAI_INSTALL_REEXEC:-}" ]; then
+if [ ! -t 0 ] && [ "$HAVE_TTY" -eq 1 ] && [ -z "${EKAI_INSTALL_REEXEC:-}" ]; then
   # No .sh suffix: BSD mktemp (macOS) only randomizes a trailing run of X's
   # -- X's followed by a suffix are left completely literal, so every run
   # tried to create the exact same /tmp/ekai-install-XXXXXX.sh and failed
@@ -253,6 +324,8 @@ offer_auto_install_missing_tools() {
     warn "No supported package manager found (brew/apt-get/dnf/yum) — can't auto-install."
     return 0
   fi
+  # Installing needs sudo and its password: not something to do unasked.
+  [ "$ASSUME_YES" -eq 1 ] && return 0
 
   echo "" >/dev/tty
   echo "${bold}Missing tools:${reset}${_missing_tools}" >/dev/tty
@@ -286,6 +359,25 @@ offer_auto_install_missing_tools() {
 need curl "Install it with: brew install curl (macOS) or apt-get install curl / yum install curl (Linux)."
 fail_if_missing_tools
 
+# ── Answers under --yes ───────────────────────────────────────────────────────
+# no_default <question>: --yes reached a question only a person can answer.
+no_default() {
+  die "--yes: \"$1\" has no default, so it needs an answer. Put it in a settings file (--config <file>) or run without --yes."
+}
+
+# read_answer <var> <question> [default]: reads one line from the terminal
+# into <var>. With --yes nothing is read: <var> gets the default, and a
+# question without one ends the run rather than waiting for an answer.
+read_answer() {
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    [ $# -ge 3 ] || no_default "$2"
+    echo "${3:-(none)} (--yes)" >&2
+    printf -v "$1" '%s' "$3"
+    return 0
+  fi
+  read -r "${1?}" </dev/tty
+}
+
 # Prompts for "<prompt>: " and keeps re-asking "<prompt> (required): " until
 # something non-empty comes back, then writes it into the caller's variable.
 # Pass -s to read silently (for secrets) -- it still re-prompts the same
@@ -295,6 +387,7 @@ fail_if_missing_tools
 # across deploy_gcp/deploy_aws.
 ask_required() {
   local __var="$1" __prompt="$2" __silent="${3:-}" __value=""
+  [ "$ASSUME_YES" -eq 1 ] && no_default "$__prompt"
   printf "%s: " "$__prompt" >/dev/tty
   while [ -z "$__value" ]; do
     if [ "$__silent" = "-s" ]; then
@@ -454,7 +547,7 @@ ask_deployment_type() {
   echo "  2) Cloud  (Kubernetes via Helm)" >/dev/tty
   echo "" >/dev/tty
   printf "Enter choice [1/2]: " >/dev/tty
-  read -r choice </dev/tty
+  read_answer choice "Where do you want to deploy ekai?"
   case "$choice" in
     1|local|Local)   echo "local" ;;
     2|cloud|Cloud)   echo "cloud" ;;
@@ -582,8 +675,12 @@ local_install_exists() {
 ask_yes_no() {
   local prompt="$1" default="${2:-n}" answer hint="[y/N]"
   [ "$default" = "y" ] && hint="[Y/n]"
-  printf "%s %s " "$prompt" "$hint" >/dev/tty
-  read -r answer </dev/tty
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    printf "%s %s " "$prompt" "$hint" >&2
+  else
+    printf "%s %s " "$prompt" "$hint" >/dev/tty
+  fi
+  read_answer answer "$prompt" "$default"
   answer="${answer:-$default}"
   case "$answer" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
 }
@@ -790,7 +887,7 @@ ask_cloud_provider() {
   echo "  4) Other (manual)" >/dev/tty
   echo "" >/dev/tty
   printf "Enter choice [1-4]: " >/dev/tty
-  read -r choice </dev/tty
+  read_answer choice "Which cloud provider?"
   case "$choice" in
     1|AWS|aws)    echo "aws" ;;
     2|Azure|azure) echo "azure" ;;
@@ -1075,7 +1172,7 @@ ask_email_provider() {
   info "This is a separate, optional choice about which service delivers app emails — unrelated to which cloud hosts the deployment. By default, Ekai's own licensing portal sends these for you, no setup needed." >/dev/tty
   printf "Provide your own SendGrid or AWS SES credentials for this? [y/N]: " >/dev/tty
   local use_own_email
-  read -r use_own_email </dev/tty
+  read_answer use_own_email "Provide your own SendGrid or AWS SES credentials?" n
   email_provider="licensing"
   sendgrid_api_key="" sendgrid_from_email=""
   ses_aws_region="" ses_access_key_id="" ses_secret_access_key="" ses_from_email=""
@@ -1084,7 +1181,7 @@ ask_email_provider() {
       printf "  1) SendGrid\n  2) AWS SES\n" >/dev/tty
       printf "Which provider? [1/2]: " >/dev/tty
       local email_choice
-      read -r email_choice </dev/tty
+      read_answer email_choice "Which email provider?"
       case "$email_choice" in
         1|sendgrid|SendGrid)
           email_provider="sendgrid"
@@ -1094,7 +1191,7 @@ ask_email_provider() {
         2|ses|SES)
           email_provider="ses"
           printf "AWS SES region [us-east-1]: " >/dev/tty
-          read -r ses_aws_region </dev/tty
+          read_answer ses_aws_region "AWS SES region" ""
           ses_aws_region="${ses_aws_region:-us-east-1}"
           ask_required ses_access_key_id "AWS access key ID"
           ask_required ses_secret_access_key "AWS secret access key" -s
@@ -1118,7 +1215,7 @@ deploy_gcp() {
 
   printf "GCP region [us-east1]: " >/dev/tty
   local gcp_region
-  read -r gcp_region </dev/tty
+  read_answer gcp_region "GCP region" ""
   gcp_region="${gcp_region:-us-east1}"
 
   echo "" >/dev/tty
@@ -1126,7 +1223,7 @@ deploy_gcp() {
   local gcp_env
   while :; do
     printf "Environment name: " >/dev/tty
-    read -r gcp_env </dev/tty
+    read_answer gcp_env "Environment name"
     if [ -z "$gcp_env" ]; then
       printf "Environment name is required: " >/dev/tty
     elif [ "$gcp_env" = "customer" ]; then
@@ -1426,7 +1523,7 @@ check_tfvars_overwrite() {
   warn "${tfvars_file} already exists."
   printf "Overwrite it with the values just entered? [Y/n]: " >/dev/tty
   local overwrite
-  read -r overwrite </dev/tty
+  read_answer overwrite "Overwrite ${tfvars_file}?" ""
   case "$overwrite" in
     n|N|no|No)
       info "Keeping existing ${tfvars_file}."
@@ -1544,7 +1641,7 @@ deploy_aws() {
 
   printf "AWS region [us-east-1]: " >/dev/tty
   local aws_region
-  read -r aws_region </dev/tty
+  read_answer aws_region "AWS region" ""
   aws_region="${aws_region:-us-east-1}"
 
   echo "" >/dev/tty
@@ -1552,7 +1649,7 @@ deploy_aws() {
   local aws_env=""
   while [ -z "$aws_env" ]; do
     printf "Environment name: " >/dev/tty
-    read -r aws_env </dev/tty
+    read_answer aws_env "Environment name"
     if [ -z "$aws_env" ]; then
       printf "Environment name is required: " >/dev/tty
     elif [ "$aws_env" = "customer" ]; then
@@ -1702,7 +1799,7 @@ ask_azure_tls() {
   echo "  2) Your certificate in Azure Key Vault — when you renew it there, the cluster picks it up" >/dev/tty
   echo "  3) Your certificate file (.pem/.crt and its key, or .pfx) — you replace it before it expires" >/dev/tty
   printf "Choice [1]: " >/dev/tty
-  read -r tls_choice </dev/tty
+  read_answer tls_choice "TLS certificate" ""
   case "${tls_choice:-1}" in
     1)
       azure_tls_source="letsencrypt"
@@ -1870,7 +1967,7 @@ ask_number() {
   [ -n "${3:-}" ] && low=0
   while :; do
     printf "%s [%s-%s]: " "$1" "$low" "$2" >/dev/tty
-    read -r n </dev/tty || exit 1
+    read_answer n "$1" || exit 1
     if [[ "$n" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$n" -ge "$low" ] && [ "$n" -le "$2" ]; then
       echo "$n"
       return 0
@@ -1940,7 +2037,7 @@ ask_azure_cidr() {
   done
   while :; do
     printf "%s [%s]: " "$prompt" "$suggestion" >/dev/tty
-    read -r cidr </dev/tty || exit 1
+    read_answer cidr "$prompt" "$suggestion" || exit 1
     cidr="${cidr:-$suggestion}"
     if [[ ! "$cidr" =~ ^${octet}\.${octet}\.${octet}\.${octet}/(0|[1-9][0-9]?)$ ]]; then
       warn "\"${cidr}\" isn't an IPv4 range like 10.1.0.0/16." >/dev/tty
@@ -2209,7 +2306,7 @@ deploy_azure() {
 
   printf "Azure region [northeurope]: " >/dev/tty
   local azure_region
-  read -r azure_region </dev/tty
+  read_answer azure_region "Azure region" ""
   azure_region="${azure_region:-northeurope}"
 
   echo "" >/dev/tty
@@ -2217,7 +2314,7 @@ deploy_azure() {
   local azure_env="" env_rg
   while [ -z "$azure_env" ]; do
     printf "Environment name: " >/dev/tty
-    read -r azure_env </dev/tty
+    read_answer azure_env "Environment name"
     if [ -z "$azure_env" ]; then
       printf "Environment name is required: " >/dev/tty
       azure_env=""
@@ -2472,7 +2569,7 @@ main() {
     warn "Found previous run artifacts for GCP env '${partial_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
     local resume_choice
-    read -r resume_choice </dev/tty
+    read_answer resume_choice "Retry that deploy?" n
     case "$resume_choice" in
       y|Y|yes|Yes)
         check_gcp_requirements
@@ -2505,7 +2602,7 @@ main() {
     warn "Found previous run artifacts for AWS env '${partial_aws_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
     local aws_resume_choice
-    read -r aws_resume_choice </dev/tty
+    read_answer aws_resume_choice "Retry that deploy?" n
     case "$aws_resume_choice" in
       y|Y|yes|Yes)
         if check_aws_prereqs; then
@@ -2538,7 +2635,7 @@ main() {
     warn "Found previous run artifacts for Azure env '${partial_azure_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
     local azure_resume_choice
-    read -r azure_resume_choice </dev/tty
+    read_answer azure_resume_choice "Retry that deploy?" n
     case "$azure_resume_choice" in
       y|Y|yes|Yes)
         if check_azure_prereqs; then
