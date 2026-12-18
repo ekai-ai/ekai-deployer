@@ -2638,8 +2638,7 @@ check_azure_permissions() {
   local settings="${AZURE_DEPLOY_DIR}/env/$1.tfvars.json"
   local sub rg env shared purge account me_type me_name me_id sub_scope rg_scope
   local sub_perms rg_perms rg_exists ns providers registered sp_name app_id create_apps roles role
-  local missing=() fixes=() sub_wide=0 needs_owner=0 skipped=0 action what scope line
-  echo "==> Permissions of your Azure login"
+  local missing=() fixes=() sub_wide=0 needs_owner=0 action what scope line
   if [ ! -f "$settings" ]; then
     warn "No ${settings} (an older settings format); skipping the permission check."
     return 0
@@ -2713,11 +2712,9 @@ EOT
       done
     else
       warn "Couldn't list the subscription's resource providers; skipping that check."
-      skipped=1
     fi
   else
     warn "Couldn't read your Azure role assignments on ${sub}; skipping the role checks."
-    skipped=1
   fi
 
   # The deployer's app registration (az ad sp create-for-rbac), or resetting
@@ -2725,10 +2722,8 @@ EOT
   sp_name="ekai-terraform-${env}"
   if [ "$me_type" = "servicePrincipal" ]; then
     warn "Can't check from here whether ${me_name} may create app registrations: a service principal needs the Microsoft Graph application permission Application.ReadWrite.OwnedBy (or .All)."
-    skipped=1
   elif ! app_id=$(az ad sp list --display-name "$sp_name" --query "[?displayName=='${sp_name}'] | [0].appId" -o tsv 2>/dev/null); then
     warn "Couldn't look up ${sp_name} in Entra ID; skipping the app registration check."
-    skipped=1
   else
     roles=$(az rest --method get --url "https://graph.microsoft.com/v1.0/me/transitiveMemberOf/microsoft.graph.directoryRole?\$select=roleTemplateId" --query 'value[].roleTemplateId' -o tsv 2>/dev/null || true)
     role=""
@@ -2740,7 +2735,6 @@ EOT
         fixes+=("Have an Entra ID admin give you the Application Developer role (Entra admin center > Roles and administrators), or allow users to register applications (User settings).")
       elif [ -z "$create_apps" ] && [ -z "$role" ]; then
         warn "Couldn't read whether this tenant lets users register applications. If it doesn't, creating ${sp_name} needs the Application Developer role."
-        skipped=1
       fi
     elif [ -z "$role" ] && ! az ad app owner list --id "$app_id" --query '[].id' -o tsv 2>/dev/null | grep -qixF "$me_id"; then
       missing+=("resetting the credential of ${sp_name} -- an earlier run created it, and you aren't one of its owners")
@@ -2756,11 +2750,8 @@ EOT
     for line in "${fixes[@]}"; do echo "  - ${line}" >&2; done
     return 1
   fi
-  if [ "$skipped" -eq 1 ]; then
-    success "Your Azure login (${me_name}) lacks none of the rights that could be checked."
-  else
-    success "Your Azure login (${me_name}) has the rights self-deploy.sh needs."
-  fi
+  # Silent when nothing is missing: preflight already reported the login.
+  return 0
 }
 
 # deploy_azure_from_config <file>: --config, or quick setup's "settings file"
