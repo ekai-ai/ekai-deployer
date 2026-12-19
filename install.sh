@@ -2315,6 +2315,76 @@ ask_azure_resource_group() {
   azure_resource_group="$rg"
 }
 
+# free_subnet_range <VNet ranges> <ranges in use> <prefix>...: prints the first
+# block of the first prefix length that fits in the VNet without overlapping a
+# range in use (both space-separated); nothing if none does. Looks at the
+# first 4096 blocks of each VNet range.
+free_subnet_range() {
+  local spaces="$1" taken="$2" len space base size count i cand
+  shift 2
+  for len in "$@"; do
+    for space in $spaces; do
+      [[ "$space" == *:* ]] && continue
+      [ "${space#*/}" -le "$len" ] || continue
+      base=$(($(ipv4_to_int "${space%/*}") & $(cidr_mask "${space#*/}")))
+      size=$((1 << (32 - len)))
+      count=$((1 << (len - ${space#*/})))
+      [ "$count" -gt 4096 ] && count=4096
+      for ((i = 0; i < count; i++)); do
+        cand="$(int_to_ipv4 $((base + i * size)))/${len}"
+        # shellcheck disable=SC2086
+        if ! cidr_clash "$cand" $taken $AKS_RESERVED_RANGES >/dev/null; then
+          echo "$cand"
+          return 0
+        fi
+      done
+    done
+  done
+}
+
+# ask_subnet_range <prompt> <VNet ranges> <ranges in use> <smallest prefix>
+# <largest prefix> <preferred prefix>...: asks for a range inside the VNet
+# for a new subnet, overlapping none in use, offering the first free block
+# of the preferred sizes. Prints it as a network address. Called in $(...).
+ask_subnet_range() {
+  local prompt="$1" spaces="$2" taken="$3" min_len="$4" max_len="$5" suggestion cidr clash len inside space
+  local octet='(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])'
+  shift 5
+  suggestion=$(free_subnet_range "$spaces" "$taken" "$@")
+  while :; do
+    printf "%s [%s]: " "$prompt" "$suggestion" >/dev/tty
+    read_answer cidr "$prompt" "$suggestion" || exit 1
+    cidr="${cidr:-$suggestion}"
+    if [[ ! "$cidr" =~ ^${octet}\.${octet}\.${octet}\.${octet}/(0|[1-9][0-9]?)$ ]]; then
+      warn "\"${cidr}\" isn't an IPv4 range like 10.1.0.0/24." >/dev/tty
+      continue
+    fi
+    len=${cidr#*/}
+    if [ "$len" -lt "$min_len" ] || [ "$len" -gt "$max_len" ]; then
+      warn "${cidr} is a /${len}; this subnet has to be between a /${min_len} and a /${max_len}." >/dev/tty
+      continue
+    fi
+    cidr="$(int_to_ipv4 $(($(ipv4_to_int "${cidr%/*}") & $(cidr_mask "$len"))))/${len}"
+    inside=0
+    for space in $spaces; do
+      if [[ "$space" != *:* ]] && [ "$len" -ge "${space#*/}" ] && cidr_overlap "$cidr" "$space"; then
+        inside=1
+      fi
+    done
+    if [ "$inside" -eq 0 ]; then
+      warn "${cidr} isn't inside the VNet's address space (${spaces// /, })." >/dev/tty
+      continue
+    fi
+    # shellcheck disable=SC2086
+    if clash=$(cidr_clash "$cidr" $taken $AKS_RESERVED_RANGES); then
+      warn "${cidr} overlaps ${clash}, which a subnet already uses or AKS reserves." >/dev/tty
+      continue
+    fi
+    echo "$cidr"
+    return 0
+  done
+}
+
 # offer_own_vnet <what to do instead>: for a VNet that can't be used, offers
 # one of Ekai's own; dies with the advice if the client says no.
 offer_own_vnet() {
@@ -2323,11 +2393,13 @@ offer_own_vnet() {
 
 # Where AKS and PostgreSQL go: the `network` setting. Sets the caller's local
 # azure_network_json (declared there): empty for a VNet of Ekai's own (the
-# default), or the setting for a VNet the client already has. 0 at any of
-# its number prompts goes back to a VNet of Ekai's own.
+# default), or the setting for a VNet the client already has -- with two of
+# its subnets, or ranges for two new ones in it. 0 at any of its number
+# prompts goes back to a VNet of Ekai's own.
 ask_azure_network() {
   local region="$1" vnets count choice vnet_json vnet_name vnet_id vnet_rg usage subnets n sub name free delegation prefix
   local aks_id="" pg_id="" sub_id plugin_mode="" service_cidr dns_ip pod_cidr="" taken reserved
+  local new_subnets=0 spaces in_use aks_cidr="" pg_cidr="" usable
   local own="let Ekai create its own VNet instead"
   # The default node pools (3 system + 6 apps at most) plus upgrade surge come
   # to 14 nodes: one address each with overlay, 31 with classic Azure CNI
@@ -2335,7 +2407,7 @@ ask_azure_network() {
   local needed_classic=434 needed_overlay=14
   azure_network_json=""
   echo "" >/dev/tty
-  info "Ekai creates its own VNet (10.0.0.0/16) unless you'd rather use one you already have, e.g. one peered with your other networks. It needs two subnets: one for AKS and one for PostgreSQL." >/dev/tty
+  info "Ekai creates its own VNet (10.0.0.0/16) unless you'd rather use one you already have, e.g. one peered with your other networks. It needs two subnets there, one for AKS and one for PostgreSQL: two you already have, or two Ekai creates in it." >/dev/tty
   ask_yes_no "Use a VNet you already have?" n || return 0
 
   vnets=$(az network vnet list --subscription "$azure_subscription_id" -o json 2>/dev/null) ||
@@ -2344,7 +2416,7 @@ ask_azure_network() {
   count=$(jq 'length' <<<"$vnets")
   if [ "$count" -eq 0 ]; then
     warn "This subscription has no VNet in ${region}; the VNet has to be in the same subscription and region as the deployment." >/dev/tty
-    offer_own_vnet "Create the VNet and its two subnets first, then re-run install.sh."
+    offer_own_vnet "Create the VNet first, then re-run install.sh."
     return 0
   fi
   echo "VNets in ${region}:" >/dev/tty
@@ -2381,16 +2453,61 @@ ask_azure_network() {
       free: ([$usage[] | select((.id | ascii_downcase) == ($s.id | ascii_downcase)) | .limit - .currentValue] | first)
     }]')
   n=$(jq 'length' <<<"$subnets")
-  if [ "$n" -lt 2 ]; then
-    warn "${vnet_name} has fewer than two subnets; it needs one for AKS and one for PostgreSQL." >/dev/tty
-    offer_own_vnet "Add the two subnets, then re-run install.sh."
-    return 0
+  if [ "$n" -gt 0 ]; then
+    echo "Subnets of ${vnet_name}:" >/dev/tty
+    jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name)  \(.value.prefix)  \(.value.free // "?") free\(if .value.delegation != "" then ", delegated to \(.value.delegation)" else "" end)"' <<<"$subnets" >/dev/tty
   fi
-  echo "Subnets of ${vnet_name}:" >/dev/tty
-  jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name)  \(.value.prefix)  \(.value.free // "?") free\(if .value.delegation != "" then ", delegated to \(.value.delegation)" else "" end)"' <<<"$subnets" >/dev/tty
-  echo "  0) ${own}" >/dev/tty
+  # Creating the subnets needs a terraform-azurerm-ekai that has
+  # aks_subnet_cidr (a release from before it doesn't).
+  if ! grep -q 'aks_subnet_cidr' "${AZURE_DEPLOY_DIR}/examples/self-deploy/root/variables.tf" 2>/dev/null; then
+    if [ "$n" -lt 2 ]; then
+      warn "${vnet_name} has fewer than two subnets, and the downloaded terraform-azurerm-ekai can't create them." >/dev/tty
+      offer_own_vnet "Create an AKS subnet and a PostgreSQL subnet in ${vnet_name} first, then re-run install.sh."
+      return 0
+    fi
+  elif [ "$n" -lt 2 ]; then
+    info "${vnet_name} has fewer than two subnets, so Ekai creates its two there." >/dev/tty
+    new_subnets=1
+  else
+    echo "AKS and PostgreSQL subnets:" >/dev/tty
+    echo "  1) Two of the subnets above" >/dev/tty
+    echo "  2) Two new subnets in ${vnet_name}, created by Ekai (and deleted with it)" >/dev/tty
+    echo "  0) ${own}" >/dev/tty
+    choice=$(ask_number "Subnets" 2 "$own")
+    [ "$choice" -eq 0 ] && return 0
+    [ "$choice" -eq 2 ] && new_subnets=1
+  fi
 
-  while :; do
+  if [ "$new_subnets" -eq 1 ]; then
+    spaces=$(jq -r '.addressSpace.addressPrefixes | join(" ")' <<<"$vnet_json")
+    in_use=$(jq -r '[.[].prefix] | join(" ")' <<<"$subnets")
+    info "Ranges for the two new subnets: inside ${vnet_name} (${spaces// /, }) and apart from its subnets. AKS's takes an address per node and, with classic Azure CNI, per pod (${needed_classic} for the default node pools, a /23); PostgreSQL's at least a /28." >/dev/tty
+    while :; do
+      aks_cidr=$(ask_subnet_range "Range for the AKS subnet" "$spaces" "$in_use" 16 28 22 23 24 25 26 27 28)
+      usable=$(((1 << (32 - ${aks_cidr#*/})) - 5))
+      plugin_mode=""
+      if [ "$usable" -lt "$needed_classic" ]; then
+        if [ "$usable" -lt "$needed_overlay" ]; then
+          warn "${aks_cidr} has ${usable} usable addresses; even with Azure CNI Overlay the cluster needs ${needed_overlay}." >/dev/tty
+          continue
+        fi
+        warn "${aks_cidr} has ${usable} usable addresses. With classic Azure CNI every pod takes one, so the default node pools need ${needed_classic}." >/dev/tty
+        if ! ask_yes_no "Use Azure CNI Overlay instead (pods get addresses outside your VNet, the subnet needs one per node)?" y; then
+          continue
+        fi
+        # Overlay uses these names as Kubernetes labels, which stop at 63.
+        if [ ${#vnet_name} -gt 63 ] || [ ${#vnet_rg} -gt 63 ]; then
+          warn "With Azure CNI Overlay the names of the VNet and its resource group have to be 63 characters or fewer." >/dev/tty
+          continue
+        fi
+        plugin_mode="overlay"
+      fi
+      break
+    done
+    pg_cidr=$(ask_subnet_range "Range for the PostgreSQL subnet" "$spaces" "$in_use $aks_cidr" 16 28 24 26 28)
+  fi
+
+  while [ "$new_subnets" -eq 0 ]; do
     choice=$(ask_number "Subnet for AKS" "$n" "$own")
     [ "$choice" -eq 0 ] && return 0
     sub=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$subnets")
@@ -2426,7 +2543,7 @@ ask_azure_network() {
     break
   done
 
-  while :; do
+  while [ "$new_subnets" -eq 0 ]; do
     choice=$(ask_number "Subnet for PostgreSQL" "$n" "$own")
     [ "$choice" -eq 0 ] && return 0
     sub=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$subnets")
@@ -2474,11 +2591,14 @@ ask_azure_network() {
   fi
 
   azure_network_json=$(jq -n --arg vnet "$vnet_id" --arg aks "$aks_id" --arg pg "$pg_id" --arg mode "$plugin_mode" \
+    --arg aks_cidr "$aks_cidr" --arg pg_cidr "$pg_cidr" \
     --arg svc "$service_cidr" --arg dns "$dns_ip" --arg pod "$pod_cidr" '
-    {vnet_id: $vnet, aks_subnet_id: $aks, postgres_subnet_id: $pg}
+    {vnet_id: $vnet}
+    + (if $aks_cidr != "" then {aks_subnet_cidr: $aks_cidr, postgres_subnet_cidr: $pg_cidr}
+       else {aks_subnet_id: $aks, postgres_subnet_id: $pg} end)
     + (if $mode == "" then {} else {plugin_mode: $mode, pod_cidr: $pod} end)
     + {service_cidr: $svc, dns_service_ip: $dns}')
-  success "VNet ${vnet_name}${plugin_mode:+, Azure CNI Overlay}" >/dev/tty
+  success "VNet ${vnet_name}${aks_cidr:+, new subnets ${aks_cidr} (AKS) and ${pg_cidr} (PostgreSQL)}${plugin_mode:+, Azure CNI Overlay}" >/dev/tty
 }
 
 # A path from the settings file, resolved the way terraform-azurerm-ekai
@@ -2863,6 +2983,10 @@ deploy_azure() {
     fi
   done
 
+  # Before the network questions: they offer only what this copy of
+  # terraform-azurerm-ekai supports.
+  download_cloud_repo azure "$AZURE_DEPLOY_DIR"
+
   # The resource group and VNet questions only for those who want them: the
   # default is a new resource group ekai-saas-<env> and a VNet of Ekai's own.
   local azure_resource_group="" azure_shared_resource_group=false azure_network_json="" advanced=n
@@ -2892,7 +3016,6 @@ deploy_azure() {
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
   ask_email_provider
 
-  download_cloud_repo azure "$AZURE_DEPLOY_DIR"
   # The settings below are JSON with a `tls` setting, which a checkout from
   # before both were supported can't read.
   # A VNet or shared resource group answered above needs a checkout that
@@ -2900,7 +3023,8 @@ deploy_azure() {
   local azure_settings_vars="${AZURE_DEPLOY_DIR}/examples/self-deploy/root/variables.tf"
   if [ ! -f "${AZURE_DEPLOY_DIR}/scripts/lib/config.sh" ] ||
     { { [ -n "$azure_network_json" ] || [ "$azure_shared_resource_group" = true ]; } &&
-      ! grep -q '^variable "shared_resource_group"' "$azure_settings_vars"; }; then
+      ! grep -q '^variable "shared_resource_group"' "$azure_settings_vars"; } ||
+    { [[ "$azure_network_json" == *aks_subnet_cidr* ]] && ! grep -q 'aks_subnet_cidr' "$azure_settings_vars"; }; then
     die "${AZURE_DEPLOY_DIR} is an older copy of terraform-azurerm-ekai than this installer needs. Move it somewhere else (keep it if it holds an earlier deployment: settings in env/, credentials in .self-deploy/) and re-run to download a current one."
   fi
 
