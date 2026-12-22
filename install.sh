@@ -4,16 +4,93 @@ set -euo pipefail
 # ──────────────────────────────────────────────────────────────────────────────
 # Ekai deployer
 # Usage: curl -fsSL https://raw.githubusercontent.com/ekai-ai/ekai-deployer/refs/heads/main/install.sh | bash
+#        curl -fsSL .../install.sh | bash -s -- [options]    (see --help)
 # ──────────────────────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<'EOF'
+Ekai deployer
+
+Usage: install.sh [options]
+
+With no options it asks what to deploy and where. Options:
+
+  --config <file>   Deploy to Azure from a settings file instead of answering
+                    questions: the JSON terraform-azurerm-ekai reads from
+                    env/<env>.tfvars.json. It is checked, then copied there.
+                    Relative file paths in it (tls.cert_file, tls.key_file)
+                    are relative to the terraform-azurerm-ekai folder.
+  --preflight       Check only: download the Terraform repo, write and check
+                    the settings, run its preflight checks and the permission
+                    check, print the report and exit (non-zero if anything
+                    failed). Creates nothing in the cloud.
+  --yes, -y         With --config: don't ask, take the default for every
+                    confirmation. Runs the preflight checks first and
+                    deploys only if they pass. Doesn't install missing tools.
+                    With --preflight too it needs no terminal.
+  --version <tag>   Which release of the Terraform repo to download, e.g.
+                    v0.2.0, or "main". Default for Azure: the latest release
+                    (main while there is none); AWS and GCP: main.
+  -h, --help        Show this help.
+
+Examples:
+  install.sh --config ./prod.tfvars.json --preflight
+  install.sh --config ./prod.tfvars.json --yes --version v0.2.0
+EOF
+}
+
+CONFIG_FILE=""
+PREFLIGHT_ONLY=0
+ASSUME_YES=0
+REPO_VERSION=""
+DEPLOY_TOKEN="" # set once the browser login has run
+# A function, so "$@" is still the original arguments for the re-exec below.
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --config | --version)
+        if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+          echo "ERROR: $1 needs a value (see --help)." >&2
+          exit 2
+        fi
+        if [ "$1" = "--config" ]; then CONFIG_FILE="$2"; else REPO_VERSION="$2"; fi
+        shift 2
+        ;;
+      --config=*) CONFIG_FILE="${1#*=}"; shift ;;
+      --version=*) REPO_VERSION="${1#*=}"; shift ;;
+      --preflight) PREFLIGHT_ONLY=1; shift ;;
+      --yes | -y) ASSUME_YES=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *)
+        echo "ERROR: unknown option: $1 (see --help)." >&2
+        exit 2
+        ;;
+    esac
+  done
+  # Without a settings file the first question (local or cloud) has no default,
+  # so --yes alone could only stop there.
+  if [ "$ASSUME_YES" -eq 1 ] && [ -z "$CONFIG_FILE" ]; then
+    echo "ERROR: --yes needs --config <file>: without a settings file there are questions only you can answer." >&2
+    exit 2
+  fi
+  if [ -n "$REPO_VERSION" ] && [[ ! "$REPO_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "ERROR: --version \"${REPO_VERSION}\" isn't a release tag like v0.2.0." >&2
+    exit 2
+  fi
+}
+parse_args "$@"
 
 # Everything below needs a real controlling terminal -- the re-exec further
 # down redirects from /dev/tty, and most of the script prompts for input via
 # `read ... < /dev/tty`. Fail fast with a clear message instead of letting
 # some read deep in the script die with a cryptic "/dev/tty: No such device
 # or address" when there's no terminal at all (CI, nohup, any other fully
-# non-interactive context).
-if ! { : < /dev/tty; } 2>/dev/null; then
-  echo "ERROR: this installer needs an interactive terminal (it prompts for input and redirects via /dev/tty) -- it can't run in a non-interactive context." >&2
+# non-interactive context). The one exception: --config --preflight --yes
+# asks nothing, so it can run in CI.
+HAVE_TTY=0
+{ : < /dev/tty; } 2>/dev/null && HAVE_TTY=1
+if [ "$HAVE_TTY" -eq 0 ] && ! { [ -n "$CONFIG_FILE" ] && [ "$PREFLIGHT_ONLY" -eq 1 ] && [ "$ASSUME_YES" -eq 1 ]; }; then
+  echo "ERROR: this installer needs an interactive terminal (it prompts for input and redirects via /dev/tty) -- it can't run in a non-interactive context. Only a check (--config <file> --preflight --yes) can run without one." >&2
   exit 1
 fi
 
@@ -52,18 +129,15 @@ cloud_repo_segment() {
     *)     echo "$1" ;;
   esac
 }
-cloud_repo_tarball_url() {
-  echo "https://github.com/ekai-ai/terraform-$(cloud_repo_segment "$1")-ekai/archive/refs/heads/main.tar.gz"
+cloud_repo_name() {
+  echo "terraform-$(cloud_repo_segment "$1")-ekai"
 }
 cloud_deploy_dir() {
   echo "terraform-$(cloud_repo_segment "$1")-ekai" # relative to cwd, downloaded below
 }
 
-GCP_REPO_TARBALL_URL=$(cloud_repo_tarball_url gcp)
 GCP_DEPLOY_DIR=$(cloud_deploy_dir gcp)
-AWS_REPO_TARBALL_URL=$(cloud_repo_tarball_url aws)
 AWS_DEPLOY_DIR=$(cloud_deploy_dir aws)
-AZURE_REPO_TARBALL_URL=$(cloud_repo_tarball_url azure)
 AZURE_DEPLOY_DIR=$(cloud_deploy_dir azure)
 
 # When run via `curl ... | bash`, this script's own stdin is a pipe, not a
@@ -79,7 +153,18 @@ AZURE_DEPLOY_DIR=$(cloud_deploy_dir azure)
 # than trying to recover the remainder of the current pipe, since bash may
 # have already buffered an unknown amount of this script's own source out
 # of it by this point.
-if [ ! -t 0 ] && [ -z "${EKAI_INSTALL_REEXEC:-}" ]; then
+#
+# With no terminal at all (a CI check: --config --preflight --yes), the same
+# re-exec takes stdin from /dev/null instead: bash would otherwise keep
+# reading this script from the pipe that every child (preflight.sh, az, jq)
+# inherits, and one that reads stdin would eat part of the script. Only when
+# bash really is reading the script from stdin (no BASH_SOURCE): run from a
+# file, there's no pipe to protect, and re-downloading would swap the file
+# for another version.
+REEXEC_STDIN=/dev/tty
+[ "$HAVE_TTY" -eq 1 ] || REEXEC_STDIN=/dev/null
+if [ ! -t 0 ] && [ -z "${EKAI_INSTALL_REEXEC:-}" ] &&
+  { [ "$HAVE_TTY" -eq 1 ] || [ "${#BASH_SOURCE[@]}" -eq 0 ]; }; then
   # No .sh suffix: BSD mktemp (macOS) only randomizes a trailing run of X's
   # -- X's followed by a suffix are left completely literal, so every run
   # tried to create the exact same /tmp/ekai-install-XXXXXX.sh and failed
@@ -105,7 +190,7 @@ if [ ! -t 0 ] && [ -z "${EKAI_INSTALL_REEXEC:-}" ]; then
     # this whole script in) may still be mid-write, and IT exits with
     # "curl: (23) Failure writing output to destination".
     cat <&0 >/dev/null &
-    EKAI_INSTALL_REEXEC=1 exec bash "$SELF_COPY" "$@" < /dev/tty
+    EKAI_INSTALL_REEXEC=1 exec bash "$SELF_COPY" "$@" < "$REEXEC_STDIN"
   else
     echo "Warning: could not re-download install.sh for a clean re-exec; continuing from the pipe as-is (live progress output may be suppressed for nested Terraform runs)." >&2
     rm -f "$SELF_COPY"
@@ -253,6 +338,8 @@ offer_auto_install_missing_tools() {
     warn "No supported package manager found (brew/apt-get/dnf/yum) — can't auto-install."
     return 0
   fi
+  # Installing needs sudo and its password: not something to do unasked.
+  [ "$ASSUME_YES" -eq 1 ] && return 0
 
   echo "" >/dev/tty
   echo "${bold}Missing tools:${reset}${_missing_tools}" >/dev/tty
@@ -286,6 +373,108 @@ offer_auto_install_missing_tools() {
 need curl "Install it with: brew install curl (macOS) or apt-get install curl / yum install curl (Linux)."
 fail_if_missing_tools
 
+# ── Answers under --yes ───────────────────────────────────────────────────────
+# no_default <question>: --yes reached a question only a person can answer.
+no_default() {
+  die "--yes: \"$1\" has no default, so it needs an answer. Put it in a settings file (--config <file>) or run without --yes."
+}
+
+# read_answer <var> <question> [default]: reads one line from the terminal
+# into <var>. With --yes nothing is read: <var> gets the default, and a
+# question without one ends the run rather than waiting for an answer.
+read_answer() {
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    [ $# -ge 3 ] || no_default "$2"
+    echo "${3:-(none)} (--yes)" >&2
+    printf -v "$1" '%s' "$3"
+    return 0
+  fi
+  read -r "${1?}" </dev/tty
+}
+
+# ── Downloading the Terraform repos ───────────────────────────────────────────
+# Clouds whose Terraform repo publishes GitHub releases; the others are
+# downloaded from main unless --version names a tag.
+RELEASED_CLOUDS="azure"
+
+# repo_ref <cloud>: the git ref to download, "tags/<tag>" or "heads/main".
+# Called in $(...): messages go to stderr, and a die only ends the
+# subshell, so callers add || exit 1.
+repo_ref() {
+  local repo body headers code tag="" reset_at resets
+  repo=$(cloud_repo_name "$1")
+  if [ "$REPO_VERSION" = "main" ]; then
+    echo "heads/main"
+    return 0
+  elif [ -n "$REPO_VERSION" ]; then
+    echo "tags/${REPO_VERSION}"
+    return 0
+  elif [[ " ${RELEASED_CLOUDS} " != *" $1 "* ]]; then
+    echo "heads/main"
+    return 0
+  fi
+  body=$(mktemp)
+  headers=$(mktemp)
+  code=$(curl -sS -o "$body" -D "$headers" -w '%{http_code}' -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/ekai-ai/${repo}/releases/latest") || code=000
+  case "$code" in
+    200)
+      tag=$(jq -r '.tag_name // empty' "$body" 2>/dev/null || true)
+      ;;
+    404)
+      warn "${repo} has no release yet; downloading its main branch instead." >&2
+      tag="main"
+      ;;
+    403 | 429)
+      if grep -qi 'rate limit' "$body"; then
+        reset_at=$(tr -d '\r' <"$headers" | grep -i '^x-ratelimit-reset:' | head -1 | sed 's/^[^:]*: *//' || true)
+        resets=""
+        [[ "$reset_at" =~ ^[0-9]+$ ]] && resets=" It resets in about $(((reset_at - $(date +%s) + 59) / 60)) minutes."
+        rm -f "$body" "$headers"
+        die "GitHub's limit on anonymous API requests (60 an hour per IP address) is used up, so the latest ${repo} release can't be looked up.${resets} Wait, or name the release with --version <tag> (see https://github.com/ekai-ai/${repo}/releases)."
+      fi
+      ;;
+  esac
+  rm -f "$body" "$headers"
+  case "$tag" in
+    "")
+      [ "$code" = "000" ] && die "Couldn't reach api.github.com to look up the latest ${repo} release. Check this machine's connection, or name the release with --version <tag>."
+      die "Couldn't look up the latest ${repo} release (api.github.com answered HTTP ${code}). Name the release with --version <tag> instead."
+      ;;
+    main) echo "heads/main" ;;
+    *) echo "tags/${tag}" ;;
+  esac
+}
+
+# download_cloud_repo <cloud> <dir>: downloads the cloud's Terraform repo into
+# <dir>, at --version or the latest release (repo_ref). An existing <dir> is
+# reused as-is; the ref it was downloaded at is kept in <dir>/.ekai-ref.
+download_cloud_repo() {
+  local cloud="$1" dir="$2" repo ref have tarball
+  repo=$(cloud_repo_name "$cloud")
+  if [ -d "$dir" ]; then
+    warn "${dir} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
+    have=$(cat "${dir}/.ekai-ref" 2>/dev/null || true)
+    if [ -n "$REPO_VERSION" ] && [ "${have#*/}" != "$REPO_VERSION" ]; then
+      [ -n "$have" ] && have="${have#*/}" || have="an unknown version"
+      warn "It was downloaded at ${have}, not --version ${REPO_VERSION}. Move it away and re-run to download ${REPO_VERSION}."
+    fi
+    return 0
+  fi
+  ref=$(repo_ref "$cloud") || exit 1
+  info "Downloading ${repo} (${ref#*/})…"
+  tarball=$(mktemp)
+  if ! curl -fsSL "https://github.com/ekai-ai/${repo}/archive/refs/${ref}.tar.gz" -o "$tarball"; then
+    rm -f "$tarball"
+    die "Couldn't download ${repo} ${ref#*/}. Check the name against https://github.com/ekai-ai/${repo}/releases."
+  fi
+  mkdir -p "$dir"
+  tar -xzf "$tarball" --strip-components=1 -C "$dir"
+  rm -f "$tarball"
+  echo "$ref" >"${dir}/.ekai-ref"
+  success "Downloaded ${repo} ${ref#*/}"
+}
+
 # Prompts for "<prompt>: " and keeps re-asking "<prompt> (required): " until
 # something non-empty comes back, then writes it into the caller's variable.
 # Pass -s to read silently (for secrets) -- it still re-prompts the same
@@ -295,6 +484,7 @@ fail_if_missing_tools
 # across deploy_gcp/deploy_aws.
 ask_required() {
   local __var="$1" __prompt="$2" __silent="${3:-}" __value=""
+  [ "$ASSUME_YES" -eq 1 ] && no_default "$__prompt"
   printf "%s: " "$__prompt" >/dev/tty
   while [ -z "$__value" ]; do
     if [ "$__silent" = "-s" ]; then
@@ -454,7 +644,7 @@ ask_deployment_type() {
   echo "  2) Cloud  (Kubernetes via Helm)" >/dev/tty
   echo "" >/dev/tty
   printf "Enter choice [1/2]: " >/dev/tty
-  read -r choice </dev/tty
+  read_answer choice "Where do you want to deploy ekai?"
   case "$choice" in
     1|local|Local)   echo "local" ;;
     2|cloud|Cloud)   echo "cloud" ;;
@@ -582,8 +772,12 @@ local_install_exists() {
 ask_yes_no() {
   local prompt="$1" default="${2:-n}" answer hint="[y/N]"
   [ "$default" = "y" ] && hint="[Y/n]"
-  printf "%s %s " "$prompt" "$hint" >/dev/tty
-  read -r answer </dev/tty
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    printf "%s %s " "$prompt" "$hint" >&2
+  else
+    printf "%s %s " "$prompt" "$hint" >/dev/tty
+  fi
+  read_answer answer "$prompt" "$default"
   answer="${answer:-$default}"
   case "$answer" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
 }
@@ -790,7 +984,7 @@ ask_cloud_provider() {
   echo "  4) Other (manual)" >/dev/tty
   echo "" >/dev/tty
   printf "Enter choice [1-4]: " >/dev/tty
-  read -r choice </dev/tty
+  read_answer choice "Which cloud provider?"
   case "$choice" in
     1|AWS|aws)    echo "aws" ;;
     2|Azure|azure) echo "azure" ;;
@@ -1027,9 +1221,11 @@ detect_partial_deploy() {
   # instead of `ls -t | grep` (shellcheck SC2010) -- `-nt` is a bash/POSIX
   # builtin on both Linux and macOS, unlike `stat`'s flags which differ
   # between them.
+  # *.tfvars.json too: terraform-azurerm-ekai's settings are written as JSON
+  # (see deploy_azure).
   shopt -s nullglob
   local f candidate=""
-  for f in "${tfvars_dir}"/*.tfvars; do
+  for f in "${tfvars_dir}"/*.tfvars "${tfvars_dir}"/*.tfvars.json; do
     [ "$(basename "$f")" = "customer.tfvars" ] && continue
     if [ -z "$candidate" ] || [ "$f" -nt "$candidate" ]; then
       candidate="$f"
@@ -1038,8 +1234,9 @@ detect_partial_deploy() {
   shopt -u nullglob
   [ -n "$candidate" ] || return 0
 
+  # <env>.tfvars or <env>.tfvars.json: drop the optional .json, then .tfvars.
   local env_name
-  env_name=$(basename "$candidate" .tfvars)
+  env_name=$(basename "${candidate%.json}" .tfvars)
 
   local artifact_file="${deploy_dir}/.self-deploy/${env_name}${artifact_suffix}"
   local backend_file="${tfvars_dir}/backend-${env_name}.tfbackend"
@@ -1072,7 +1269,7 @@ ask_email_provider() {
   info "This is a separate, optional choice about which service delivers app emails — unrelated to which cloud hosts the deployment. By default, Ekai's own licensing portal sends these for you, no setup needed." >/dev/tty
   printf "Provide your own SendGrid or AWS SES credentials for this? [y/N]: " >/dev/tty
   local use_own_email
-  read -r use_own_email </dev/tty
+  read_answer use_own_email "Provide your own SendGrid or AWS SES credentials?" n
   email_provider="licensing"
   sendgrid_api_key="" sendgrid_from_email=""
   ses_aws_region="" ses_access_key_id="" ses_secret_access_key="" ses_from_email=""
@@ -1081,7 +1278,7 @@ ask_email_provider() {
       printf "  1) SendGrid\n  2) AWS SES\n" >/dev/tty
       printf "Which provider? [1/2]: " >/dev/tty
       local email_choice
-      read -r email_choice </dev/tty
+      read_answer email_choice "Which email provider?"
       case "$email_choice" in
         1|sendgrid|SendGrid)
           email_provider="sendgrid"
@@ -1091,7 +1288,7 @@ ask_email_provider() {
         2|ses|SES)
           email_provider="ses"
           printf "AWS SES region [us-east-1]: " >/dev/tty
-          read -r ses_aws_region </dev/tty
+          read_answer ses_aws_region "AWS SES region" ""
           ses_aws_region="${ses_aws_region:-us-east-1}"
           ask_required ses_access_key_id "AWS access key ID"
           ask_required ses_secret_access_key "AWS secret access key" -s
@@ -1112,10 +1309,11 @@ deploy_gcp() {
   ask_required gcp_project_id "GCP project ID"
 
   check_gcp_permissions "$gcp_project_id"
+  ask_next_step
 
   printf "GCP region [us-east1]: " >/dev/tty
   local gcp_region
-  read -r gcp_region </dev/tty
+  read_answer gcp_region "GCP region" ""
   gcp_region="${gcp_region:-us-east1}"
 
   echo "" >/dev/tty
@@ -1123,7 +1321,7 @@ deploy_gcp() {
   local gcp_env
   while :; do
     printf "Environment name: " >/dev/tty
-    read -r gcp_env </dev/tty
+    read_answer gcp_env "Environment name"
     if [ -z "$gcp_env" ]; then
       printf "Environment name is required: " >/dev/tty
     elif [ "$gcp_env" = "customer" ]; then
@@ -1149,18 +1347,7 @@ deploy_gcp() {
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
   ask_email_provider
 
-  if [ -d "$GCP_DEPLOY_DIR" ]; then
-    warn "${GCP_DEPLOY_DIR} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
-  else
-    info "Downloading terraform-google-ekai…"
-    local tarball
-    tarball=$(mktemp)
-    curl -fsSL "$GCP_REPO_TARBALL_URL" -o "$tarball"
-    mkdir -p "$GCP_DEPLOY_DIR"
-    tar -xzf "$tarball" --strip-components=1 -C "$GCP_DEPLOY_DIR"
-    rm -f "$tarball"
-    success "Downloaded terraform-google-ekai"
-  fi
+  download_cloud_repo gcp "$GCP_DEPLOY_DIR"
 
   local tfvars_dir="${GCP_DEPLOY_DIR}/env"
   local tfvars_file="${tfvars_dir}/${gcp_env}.tfvars"
@@ -1211,6 +1398,8 @@ deploy_gcp_run() {
   local gcp_project_id="$1"
   local gcp_env="$2"
   local gcp_dns_zone="$3"
+
+  preflight_gate "$GCP_DEPLOY_DIR" "$gcp_env"
 
   echo ""
   info "Ready to deploy to GCP project ${gcp_project_id} (env=${gcp_env})."
@@ -1389,8 +1578,8 @@ report_aws_azure_style_result() {
     echo "  (or parent DNS zone) — add an NS record for ${dns_zone} pointing at each:"
     echo "$name_servers" | sed 's/^/    /'
     echo "  DNS propagation can take anywhere from a few minutes to a few hours. Until it's"
-    echo "  done, the wildcard TLS cert can't be issued either — the URL above will fail or"
-    echo "  show a certificate warning in the meantime."
+    echo "  done, the URL above won't work — and with Let's Encrypt, the wildcard TLS cert"
+    echo "  can't be issued either, so it may show a certificate warning for a while after."
   fi
 
   local argocd_url
@@ -1403,6 +1592,119 @@ report_aws_azure_style_result() {
     echo "    terraform output -raw argocd_admin_password_plaintext)"
   fi
   echo ""
+}
+
+# ── Preflight before the deploy ───────────────────────────────────────────────
+# What to do once the settings are written: "preflight" (run the Terraform
+# repo's read-only checks, then offer the deploy) or "deploy" (straight to
+# self-deploy.sh, as before; it runs the same checks first and stops if they
+# fail). Asked right after the subscription or project is chosen; acted on by
+# preflight_gate in deploy_<cloud>_run. The resume paths in main never ask,
+# so they deploy as before.
+NEXT_STEP="deploy"
+PREFLIGHT_DONE_ENV="" # set by preflight_gate once preflight ran and the user chose to deploy
+ask_next_step() {
+  local choice
+  # --yes, --preflight, or no terminal on stdin: check first, no question.
+  if [ "$PREFLIGHT_ONLY" -eq 1 ] || [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+    NEXT_STEP="preflight"
+    return 0
+  fi
+  echo "" >/dev/tty
+  echo "${bold}What next?${reset}" >/dev/tty
+  echo "  1) Run preflight check first (verify quota, zones, permissions, names; creates nothing)" >/dev/tty
+  echo "  2) Deploy now" >/dev/tty
+  while :; do
+    printf "Choice [1]: " >/dev/tty
+    read -r choice </dev/tty
+    case "${choice:-1}" in
+      1) NEXT_STEP="preflight"; return 0 ;;
+      2) NEXT_STEP="deploy"; return 0 ;;
+    esac
+  done
+}
+
+# preflight_gate <deploy dir> <env> [<extra check>]: with NEXT_STEP=preflight,
+# runs the repo's scripts/preflight.sh <env> and <extra check> <env> (a
+# function returning 1 on a problem), then:
+#   --preflight            exits with the result
+#   --yes / no terminal    goes on to the deploy only if everything passed
+#   otherwise              asks: deploy now (passed), or re-run / deploy
+#                          anyway / quit (failed)
+preflight_gate() {
+  local dir="$1" env="$2" extra="${3:-}" rc answer fix_file fix what settings tmp
+  [ "$NEXT_STEP" = "preflight" ] || return 0
+  # Azure's preflight writes settings that would work here (VM sizes, zones)
+  # to PREFLIGHT_FIX_FILE; on a failure they're offered below.
+  settings="${dir}/env/${env}.tfvars.json"
+  while :; do
+    rc=0
+    fix_file=$(mktemp)
+    echo ""
+    if [ -f "${dir}/scripts/preflight.sh" ]; then
+      (cd "$dir" && PREFLIGHT_FIX_FILE="$fix_file" ./scripts/preflight.sh "$env") || rc=$?
+    else
+      error "${dir} has no scripts/preflight.sh, so it's an older copy. Move it somewhere else and re-run to download a current one."
+      rc=1
+    fi
+    if [ -n "$extra" ]; then
+      echo ""
+      "$extra" "$env" || { [ "$rc" -ne 0 ] || rc=1; }
+    fi
+    echo ""
+    fix=""
+    [ -s "$fix_file" ] && fix=$(cat "$fix_file")
+    rm -f "$fix_file"
+    if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
+      if [ "$rc" -eq 0 ]; then
+        success "All checks passed. Nothing was created."
+      else
+        error "Preflight failed: fix what's marked ✗ above. Nothing was created."
+      fi
+      exit "$rc"
+    fi
+    if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+      [ "$rc" -eq 0 ] || die "Preflight failed: fix what's marked ✗ above and re-run. Nothing was deployed."
+      success "All checks passed."
+      PREFLIGHT_DONE_ENV="$env"
+      return 0
+    fi
+    if [ "$rc" -eq 0 ]; then
+      if ask_yes_no "Preflight passed. Deploy now?" y; then
+        PREFLIGHT_DONE_ENV="$env"
+        return 0
+      fi
+      info "Not deploying. The settings are in ${dir}/env/; re-run install.sh when you're ready."
+      exit 0
+    fi
+    if [ -n "$fix" ] && [ -f "$settings" ]; then
+      what=$(printf '%s' "$fix" | jq -r 'to_entries | map("\(.key) = \(.value | tojson)") | join(" and ")')
+      if ask_yes_no "Update ${settings} to ${what}?" y; then
+        tmp=$(mktemp "${settings}.XXXXXX")
+        chmod 600 "$tmp"
+        if jq --argjson fix "$fix" '. + $fix' "$settings" >"$tmp"; then
+          mv "$tmp" "$settings"
+          success "Updated ${settings}: ${what}"
+          continue
+        fi
+        rm -f "$tmp"
+        error "Couldn't write ${settings}."
+      fi
+    fi
+    while :; do
+      printf "Fix and re-run preflight [r], deploy anyway [d], or quit [q]? [q]: " >/dev/tty
+      read -r answer </dev/tty
+      case "${answer:-q}" in
+        r | R) continue 2 ;;
+        d | D)
+          warn "Deploying although preflight failed."
+          PREFLIGHT_DONE_ENV="$env"
+          return 0
+          ;;
+        q | Q) exit 1 ;;
+      esac
+    done
+  done
 }
 
 # Shared across all three deploy_<cloud> functions: if tfvars_file already
@@ -1423,7 +1725,7 @@ check_tfvars_overwrite() {
   warn "${tfvars_file} already exists."
   printf "Overwrite it with the values just entered? [Y/n]: " >/dev/tty
   local overwrite
-  read -r overwrite </dev/tty
+  read_answer overwrite "Overwrite ${tfvars_file}?" ""
   case "$overwrite" in
     n|N|no|No)
       info "Keeping existing ${tfvars_file}."
@@ -1538,10 +1840,11 @@ deploy_aws() {
   echo "" >/dev/tty
   info "Checking AWS credentials/permissions…" >/dev/tty
   check_aws_permissions
+  ask_next_step
 
   printf "AWS region [us-east-1]: " >/dev/tty
   local aws_region
-  read -r aws_region </dev/tty
+  read_answer aws_region "AWS region" ""
   aws_region="${aws_region:-us-east-1}"
 
   echo "" >/dev/tty
@@ -1549,7 +1852,7 @@ deploy_aws() {
   local aws_env=""
   while [ -z "$aws_env" ]; do
     printf "Environment name: " >/dev/tty
-    read -r aws_env </dev/tty
+    read_answer aws_env "Environment name"
     if [ -z "$aws_env" ]; then
       printf "Environment name is required: " >/dev/tty
     elif [ "$aws_env" = "customer" ]; then
@@ -1570,18 +1873,7 @@ deploy_aws() {
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
   ask_email_provider
 
-  if [ -d "$AWS_DEPLOY_DIR" ]; then
-    warn "${AWS_DEPLOY_DIR} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
-  else
-    info "Downloading terraform-aws-ekai…"
-    local tarball
-    tarball=$(mktemp)
-    curl -fsSL "$AWS_REPO_TARBALL_URL" -o "$tarball"
-    mkdir -p "$AWS_DEPLOY_DIR"
-    tar -xzf "$tarball" --strip-components=1 -C "$AWS_DEPLOY_DIR"
-    rm -f "$tarball"
-    success "Downloaded terraform-aws-ekai"
-  fi
+  download_cloud_repo aws "$AWS_DEPLOY_DIR"
 
   local tfvars_dir="${AWS_DEPLOY_DIR}/env"
   local tfvars_file="${tfvars_dir}/${aws_env}.tfvars"
@@ -1628,6 +1920,8 @@ deploy_aws_run() {
   local aws_env="$1"
   local aws_dns_zone="$2"
 
+  preflight_gate "$AWS_DEPLOY_DIR" "$aws_env"
+
   echo ""
   info "Ready to deploy to AWS (env=${aws_env})."
   info "This runs terraform-aws-ekai/scripts/self-deploy.sh, which will:"
@@ -1653,9 +1947,11 @@ deploy_aws_run() {
 
 # ── Azure deployment ──────────────────────────────────────────────────────────
 # Checks every tool terraform-azurerm-ekai's self-deploy.sh needs (terraform,
-# kubectl, jq, dig -- no gcloud/gke-gcloud-auth-plugin equivalent: AKS auth
-# goes through the az CLI directly via `az aks get-credentials`, same as the
-# AWS path's own `aws`-direct EKS auth). No dedicated check_azure_permissions
+# kubectl, jq, dig, openssl -- no gcloud/gke-gcloud-auth-plugin equivalent:
+# AKS auth goes through the az CLI directly via `az aks get-credentials`,
+# same as the AWS path's own `aws`-direct EKS auth; openssl because
+# self-deploy.sh checks the TLS certificate, and because a .pfx certificate
+# gets converted here). No dedicated check_azure_permissions
 # pre-check exists yet (unlike AWS's iam:SimulatePrincipalPolicy / GCP's
 # testIamPermissions) -- terraform-azurerm-ekai's PERMISSIONS.md documents
 # the requirement, but nothing here surfaces it on a failure. self-deploy.sh
@@ -1666,12 +1962,977 @@ deploy_aws_run() {
 check_azure_tools() {
   reset_missing_tools
   need_common_cloud_tools
+  need openssl "Install it with: brew install openssl (macOS) or sudo apt install openssl / sudo yum install openssl (Linux) — on Windows, install it inside WSL following the Linux instructions."
   offer_auto_install_missing_tools
 }
 
 check_azure_prereqs() {
   check_azure_tools
   [ -z "$_missing_tools" ]
+}
+
+# Where the wildcard certificate for *.<dns_zone> comes from -- the `tls`
+# setting in terraform-azurerm-ekai. Same idiom as ask_email_provider: sets
+# the caller's own locals (declared there) rather than taking output params:
+#   azure_tls_source         letsencrypt | key_vault | file
+#   azure_acme_email         letsencrypt
+#   azure_tls_kv_id          key_vault: the vault's resource ID
+#   azure_tls_kv_cert        key_vault: the certificate's name
+#   azure_tls_cert_file      file (PEM): the certificate (and chain)
+#   azure_tls_key_file       file (PEM): its private key
+#   azure_tls_key_password   file (PEM): the key's passphrase, if it has one
+#   azure_tls_pfx_file       file (.pfx/.p12)
+#   azure_tls_pfx_password   file (.pfx/.p12): its password (may be empty)
+# The files themselves are written by write_azure_tls_files, once the
+# terraform-azurerm-ekai checkout they go into exists.
+ask_azure_tls() {
+  local dns_zone="$1" tls_choice
+  echo "" >/dev/tty
+  echo "${bold}TLS certificate for *.${dns_zone}${reset}" >/dev/tty
+  echo "  1) Let's Encrypt — free, issued and renewed automatically" >/dev/tty
+  echo "  2) Your certificate in Azure Key Vault — when you renew it there, the cluster picks it up" >/dev/tty
+  echo "  3) Your certificate file (.pem/.crt and its key, or .pfx) — you replace it before it expires" >/dev/tty
+  printf "Choice [1]: " >/dev/tty
+  read_answer tls_choice "TLS certificate" ""
+  case "${tls_choice:-1}" in
+    1)
+      azure_tls_source="letsencrypt"
+      info "Let's Encrypt registers the certificate to an email address and sends expiry notices there." >/dev/tty
+      while :; do
+        ask_required azure_acme_email "Email for Let's Encrypt"
+        [[ "$azure_acme_email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] && break
+        warn "\"${azure_acme_email}\" doesn't look like an email address." >/dev/tty
+        azure_acme_email=""
+      done
+      ;;
+    2)
+      azure_tls_source="key_vault"
+      ask_azure_tls_key_vault
+      ;;
+    3)
+      azure_tls_source="file"
+      ask_azure_tls_file
+      ;;
+    *) die "Invalid choice: $tls_choice" ;;
+  esac
+}
+
+ask_azure_tls_key_vault() {
+  local url="" vault="" id="" tenant sub
+  info "In the Azure Portal: your Key Vault → Certificates → the certificate → its current version → Certificate Identifier." >/dev/tty
+  while :; do
+    ask_required url "Key Vault certificate URL (https://<vault>.vault.azure.net/certificates/<name>)"
+    if [[ "$url" =~ ^https://([A-Za-z0-9-]{3,24})\.vault\.azure\.net/(certificates|secrets)/([A-Za-z0-9-]{1,127})(/[A-Za-z0-9]*)?/?$ ]]; then
+      vault="${BASH_REMATCH[1]}"
+      azure_tls_kv_cert="${BASH_REMATCH[3]}"
+      break
+    fi
+    warn "That isn't a Key Vault certificate URL — expected https://<vault>.vault.azure.net/certificates/<name>." >/dev/tty
+    url=""
+  done
+
+  # Terraform needs the vault's resource ID, not its URL (ESO's role
+  # assignment is scoped to it). Look in the deployment's own subscription
+  # first, then in the other subscriptions this login can see in the same
+  # tenant -- `az account list` without --refresh, which only reads the
+  # local cache and can't change which tenant az is logged in to.
+  id=$(az keyvault show --name "$vault" --subscription "$azure_subscription_id" --query id -o tsv 2>/dev/null || true)
+  if [ -z "$id" ]; then
+    tenant=$(az account show --subscription "$azure_subscription_id" --query tenantId -o tsv 2>/dev/null || true)
+    for sub in $(az account list --query "[?tenantId=='${tenant}'].id" -o tsv 2>/dev/null || true); do
+      [ "$sub" = "$azure_subscription_id" ] && continue
+      id=$(az keyvault show --name "$vault" --subscription "$sub" --query id -o tsv 2>/dev/null || true)
+      [ -n "$id" ] && break
+    done
+  fi
+  if [ -z "$id" ]; then
+    warn "Couldn't find Key Vault ${vault} in any subscription this login can see." >/dev/tty
+    while :; do
+      ask_required id "Its resource ID (Key Vault → Properties → Resource ID)"
+      [[ "$id" =~ ^/subscriptions/[0-9a-fA-F-]{36}/resource[Gg]roups/[^/]+/providers/Microsoft\.KeyVault/vaults/${vault}$ ]] && break
+      warn "Expected /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/${vault}." >/dev/tty
+      id=""
+    done
+  fi
+  azure_tls_kv_id="$id"
+  success "Key Vault ${vault}, certificate ${azure_tls_kv_cert}" >/dev/tty
+}
+
+ask_azure_tls_file() {
+  local cert="" key="" pass=""
+  info "Only have the certificate or key as text (from an email or a portal)? Paste each into its own file first, e.g. nano ~/ekai-cert.pem, then give those paths." >/dev/tty
+  while :; do
+    ask_required cert "Certificate file (.pem/.crt, or .pfx/.p12)"
+    cert="${cert/#\~/$HOME}"
+    [ -r "$cert" ] && break
+    warn "Can't read ${cert}." >/dev/tty
+    cert=""
+  done
+
+  if grep -q -- '-----BEGIN CERTIFICATE-----' "$cert"; then
+    azure_tls_cert_file="$cert"
+    info "The certificate file should hold your certificate followed by its intermediate certificate(s)." >/dev/tty
+    while :; do
+      ask_required key "Its private key file (.key/.pem)"
+      key="${key/#\~/$HOME}"
+      [ -r "$key" ] && grep -q -- '-----BEGIN .*PRIVATE KEY-----' "$key" && break
+      warn "${key} isn't a readable PEM private key." >/dev/tty
+      key=""
+    done
+    azure_tls_key_file="$key"
+    # nginx can't use a key with a passphrase: take it now, the key is
+    # written out without one.
+    if ! openssl pkey -in "$key" -noout -passin pass: </dev/null >/dev/null 2>&1; then
+      while :; do
+        printf "The private key has a passphrase — enter it: " >/dev/tty
+        read -rs pass </dev/tty
+        echo "" >/dev/tty
+        AZURE_TLS_PASS="$pass" openssl pkey -in "$key" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1 && break
+        warn "Wrong passphrase." >/dev/tty
+      done
+      azure_tls_key_password="$pass"
+    fi
+  else
+    # Anything that isn't PEM is taken to be PKCS#12. Checked now, password
+    # included, so a mistake surfaces before the deploy starts. Older .pfx
+    # files need OpenSSL 3's -legacy.
+    azure_tls_pfx_file="$cert"
+    while :; do
+      printf "Password for %s (Enter if it has none): " "$cert" >/dev/tty
+      read -rs pass </dev/tty
+      echo "" >/dev/tty
+      if AZURE_TLS_PASS="$pass" openssl pkcs12 -in "$cert" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1 ||
+        AZURE_TLS_PASS="$pass" openssl pkcs12 -legacy -in "$cert" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1; then
+        break
+      fi
+      warn "Wrong password, or ${cert} isn't a .pfx/.p12 or PEM certificate file." >/dev/tty
+    done
+    azure_tls_pfx_password="$pass"
+  fi
+}
+
+# Writes the certificate answered in ask_azure_tls_file into $1 as
+# fullchain.pem (the certificate, then its chain) and privkey.pem
+# (unencrypted) -- the files the `tls` setting points at. PEM blocks only:
+# openssl pkcs12 puts "Bag Attributes" text around each one. The body is a
+# subshell so the umask covers every file it creates; the directory and files
+# hold a private key.
+write_azure_tls_files() (
+  umask 077
+  local dir="$1" legacy=""
+  mkdir -p "$dir"
+  if [ -n "$azure_tls_pfx_file" ]; then
+    export AZURE_TLS_PASS="$azure_tls_pfx_password"
+    openssl pkcs12 -in "$azure_tls_pfx_file" -noout -passin env:AZURE_TLS_PASS >/dev/null 2>&1 || legacy="-legacy"
+    {
+      openssl pkcs12 ${legacy:+"$legacy"} -in "$azure_tls_pfx_file" -clcerts -nokeys -passin env:AZURE_TLS_PASS
+      openssl pkcs12 ${legacy:+"$legacy"} -in "$azure_tls_pfx_file" -cacerts -nokeys -passin env:AZURE_TLS_PASS
+    } 2>/dev/null | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' >"${dir}/fullchain.pem"
+    openssl pkcs12 ${legacy:+"$legacy"} -in "$azure_tls_pfx_file" -nocerts -nodes -passin env:AZURE_TLS_PASS 2>/dev/null | openssl pkey -out "${dir}/privkey.pem"
+  else
+    awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' "$azure_tls_cert_file" >"${dir}/fullchain.pem"
+    export AZURE_TLS_PASS="$azure_tls_key_password"
+    openssl pkey -in "$azure_tls_key_file" -passin env:AZURE_TLS_PASS -out "${dir}/privkey.pem"
+  fi
+  # Checked explicitly: called as `write_azure_tls_files ... || die`, so set -e
+  # doesn't stop it partway through.
+  [ -s "${dir}/fullchain.pem" ] && [ -s "${dir}/privkey.pem" ] && chmod 600 "${dir}/fullchain.pem" "${dir}/privkey.pem"
+)
+
+# The files write_azure_tls_files saved in $1 on an earlier run of this env,
+# once its settings no longer use them -- the private key in there is
+# unencrypted. Only those two files: the directory goes too if nothing else
+# is in it.
+remove_azure_tls_files() {
+  local dir="$1"
+  [ -e "${dir}/fullchain.pem" ] || [ -e "${dir}/privkey.pem" ] || return 0
+  rm -f -- "${dir}/fullchain.pem" "${dir}/privkey.pem"
+  rmdir -- "$dir" 2>/dev/null || true
+  info "Removed the certificate files an earlier run saved in ${dir}/ — this deploy doesn't use them."
+}
+
+# ask_number <prompt> <max> [<what 0 means>]: reads a number from 1 to <max>
+# on the tty -- or 0, when there's a third argument -- re-asking until it
+# gets one, and prints it. No leading zeros: $((...)) would read 010 as
+# octal. Called as $(ask_number ...), where set -e doesn't reach, so the
+# exit on end of input (Ctrl-D) is explicit.
+ask_number() {
+  local n="" low=1
+  [ -n "${3:-}" ] && low=0
+  while :; do
+    printf "%s [%s-%s]: " "$1" "$low" "$2" >/dev/tty
+    read_answer n "$1" || exit 1
+    if [[ "$n" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$n" -ge "$low" ] && [ "$n" -le "$2" ]; then
+      echo "$n"
+      return 0
+    fi
+  done
+}
+
+# IPv4 ranges, for the network questions: the same overlap test as
+# terraform-azurerm-ekai's scripts/lib/net.sh, which isn't downloaded yet
+# when they're asked. Inputs are canonical (from Azure, or checked by
+# ask_azure_cidr), so no octet has a leading zero for $((...)) to misread.
+ipv4_to_int() {
+  local a b c d
+  IFS=. read -r a b c d <<<"$1"
+  echo $(((a << 24) | (b << 16) | (c << 8) | d))
+}
+int_to_ipv4() {
+  echo "$((($1 >> 24) & 255)).$((($1 >> 16) & 255)).$((($1 >> 8) & 255)).$(($1 & 255))"
+}
+cidr_mask() {
+  echo $(((0xFFFFFFFF << (32 - $1)) & 0xFFFFFFFF))
+}
+# cidr_overlap A B: succeeds when the IPv4 ranges A and B share an address
+# (the same network at the shorter of the two prefix lengths). IPv6 never
+# overlaps here.
+cidr_overlap() {
+  local a_ip=${1%/*} a_len=${1#*/} b_ip=${2%/*} b_len=${2#*/} len mask
+  [[ "$a_ip" == *:* || "$b_ip" == *:* ]] && return 1
+  len=$((a_len < b_len ? a_len : b_len))
+  mask=$(cidr_mask "$len")
+  [ $(($(ipv4_to_int "$a_ip") & mask)) -eq $(($(ipv4_to_int "$b_ip") & mask)) ]
+}
+# What AKS refuses for its own ranges and the VNet's.
+AKS_RESERVED_RANGES="169.254.0.0/16 172.30.0.0/16 172.31.0.0/16 192.0.2.0/24"
+# Subnet names Azure keeps for its own gateways and appliances.
+AZURE_RESERVED_SUBNETS="GatewaySubnet AzureFirewallSubnet AzureFirewallManagementSubnet AzureBastionSubnet RouteServerSubnet"
+
+# cidr_clash <range> <ranges...>: prints the first of the ranges that <range>
+# overlaps; fails if none.
+cidr_clash() {
+  local cidr="$1" r
+  shift
+  for r in "$@"; do
+    if cidr_overlap "$cidr" "$r"; then
+      echo "$r"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ask_azure_cidr <prompt> <ranges in use, space-separated> <smallest prefix>
+# <largest prefix> <candidate>...: asks for an IPv4 range of that size that
+# overlaps none of the ranges in use nor AKS's reserved ones, offering the
+# first candidate that fits. Prints it as a network address (10.1.5.0/16
+# comes back as 10.1.0.0/16). Like ask_number, called in $(...).
+ask_azure_cidr() {
+  local prompt="$1" taken="$2" min_len="$3" max_len="$4" suggestion="" cidr="" clash len octet='(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])'
+  shift 4
+  for cidr in "$@"; do
+    # Word-split on purpose: both are space-separated lists of ranges.
+    # shellcheck disable=SC2086
+    if ! cidr_clash "$cidr" $taken $AKS_RESERVED_RANGES >/dev/null; then
+      suggestion="$cidr"
+      break
+    fi
+  done
+  while :; do
+    printf "%s [%s]: " "$prompt" "$suggestion" >/dev/tty
+    read_answer cidr "$prompt" "$suggestion" || exit 1
+    cidr="${cidr:-$suggestion}"
+    if [[ ! "$cidr" =~ ^${octet}\.${octet}\.${octet}\.${octet}/(0|[1-9][0-9]?)$ ]]; then
+      warn "\"${cidr}\" isn't an IPv4 range like 10.1.0.0/16." >/dev/tty
+      continue
+    fi
+    len=${cidr#*/}
+    if [ "$len" -lt "$min_len" ] || [ "$len" -gt "$max_len" ]; then
+      warn "${cidr} is a /${len}; this range has to be between a /${min_len} and a /${max_len}." >/dev/tty
+      continue
+    fi
+    # shellcheck disable=SC2086
+    if clash=$(cidr_clash "$cidr" $taken $AKS_RESERVED_RANGES); then
+      warn "${cidr} overlaps ${clash}, which is in use or reserved by AKS." >/dev/tty
+      continue
+    fi
+    echo "$(int_to_ipv4 $(($(ipv4_to_int "${cidr%/*}") & $(cidr_mask "$len"))))/${len}"
+    return 0
+  done
+}
+
+# azure_env_group <env>: prints the resource group that already holds Ekai env
+# <env> from an earlier run, wherever it is -- the one with its Terraform state
+# (storage account ekaiterraform<env>), or one self-deploy.sh created and
+# tagged for it. Prints nothing if there's none; returns 1 if az fails.
+# az resource list rather than az storage account list: it works before
+# Microsoft.Storage is registered in the subscription.
+azure_env_group() {
+  local rg
+  rg=$(az resource list --subscription "$azure_subscription_id" --resource-type Microsoft.Storage/storageAccounts --name "ekaiterraform${1}" --query '[0].resourceGroup' -o tsv 2>/dev/null) || return 1
+  [ -n "$rg" ] || rg=$(az group list --subscription "$azure_subscription_id" --tag "ekai-managed=${1}" --query '[0].name' -o tsv 2>/dev/null) || return 1
+  echo "$rg"
+}
+
+# Which resource group the env goes in: the resource_group_name and
+# shared_resource_group settings. Sets the caller's locals (declared there):
+#   azure_resource_group          the group's name
+#   azure_shared_resource_group   true when it already holds other resources
+# $2 = n: take ekai-saas-<env> without asking, unless it's already in use.
+ask_azure_resource_group() {
+  local env="$1" ask="${2:-y}" rg="" exists resources count names
+  if [ "$ask" = y ]; then
+    echo "" >/dev/tty
+    info "Everything Ekai deploys goes in one resource group. Press Enter to have a new one created, or give the name of one you already have." >/dev/tty
+  fi
+  while :; do
+    if [ "$ask" = y ]; then
+      printf "Resource group [ekai-saas-%s]: " "$env" >/dev/tty
+      read_answer rg "Resource group" ""
+    fi
+    ask=y
+    rg="${rg:-ekai-saas-${env}}"
+    if [[ ! "$rg" =~ ^[-A-Za-z0-9._()]{0,89}[-A-Za-z0-9_()]$ ]]; then
+      warn "\"${rg}\" isn't a resource group name: letters, digits and - _ . ( ), up to 90, not ending in a period." >/dev/tty
+      continue
+    fi
+    # -o tsv: without it the answer comes in the user's own az output
+    # format, e.g. a table.
+    exists=$(az group exists --name "$rg" --subscription "$azure_subscription_id" -o tsv 2>/dev/null) ||
+      die "Couldn't check resource group ${rg} — is az logged in to subscription ${azure_subscription_id}?"
+    if [ "$exists" != "true" ]; then
+      azure_shared_resource_group=false
+      break
+    fi
+    resources=$(az resource list --resource-group "$rg" --subscription "$azure_subscription_id" -o json 2>/dev/null) ||
+      die "Couldn't list what's in resource group ${rg}."
+    count=$(jq 'length' <<<"$resources")
+    if [ "$count" = "0" ]; then
+      info "${rg} exists and is empty: Ekai uses it as its own." >/dev/tty
+      azure_shared_resource_group=false
+      break
+    fi
+    names=$(jq -r '[.[:3][].name] | join(", ")' <<<"$resources")
+    [ "$count" -gt 3 ] && names="${names}, ..."
+    warn "${rg} already holds ${count} resources (${names}). Ekai can share it, but its deployer then gets a role limited to the resource types Ekai creates instead of Owner, and Azure can't narrow that to Ekai's own resources: it could also change other Key Vaults, databases, VNets or AKS clusters in the group. The checks before the deploy list any it finds. A resource group of its own avoids that." >/dev/tty
+    if ask_yes_no "Deploy into ${rg} anyway?" n; then
+      azure_shared_resource_group=true
+      break
+    fi
+    [ "$ASSUME_YES" -eq 1 ] && no_default "Resource group (${rg} is in use)"
+  done
+  azure_resource_group="$rg"
+}
+
+# free_subnet_range <VNet ranges> <ranges in use> <prefix>...: prints the first
+# block of the first prefix length that fits in the VNet without overlapping a
+# range in use (both space-separated); nothing if none does. Looks at the
+# first 4096 blocks of each VNet range.
+free_subnet_range() {
+  local spaces="$1" taken="$2" len space base size count i cand
+  shift 2
+  for len in "$@"; do
+    for space in $spaces; do
+      [[ "$space" == *:* ]] && continue
+      [ "${space#*/}" -le "$len" ] || continue
+      base=$(($(ipv4_to_int "${space%/*}") & $(cidr_mask "${space#*/}")))
+      size=$((1 << (32 - len)))
+      count=$((1 << (len - ${space#*/})))
+      [ "$count" -gt 4096 ] && count=4096
+      for ((i = 0; i < count; i++)); do
+        cand="$(int_to_ipv4 $((base + i * size)))/${len}"
+        # shellcheck disable=SC2086
+        if ! cidr_clash "$cand" $taken $AKS_RESERVED_RANGES >/dev/null; then
+          echo "$cand"
+          return 0
+        fi
+      done
+    done
+  done
+}
+
+# ask_subnet_range <prompt> <VNet ranges> <ranges in use> <smallest prefix>
+# <largest prefix> <preferred prefix>...: asks for a range inside the VNet
+# for a new subnet, overlapping none in use, offering the first free block
+# of the preferred sizes. Prints it as a network address. Called in $(...).
+ask_subnet_range() {
+  local prompt="$1" spaces="$2" taken="$3" min_len="$4" max_len="$5" suggestion cidr clash len inside space
+  local octet='(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])'
+  shift 5
+  suggestion=$(free_subnet_range "$spaces" "$taken" "$@")
+  while :; do
+    printf "%s [%s]: " "$prompt" "$suggestion" >/dev/tty
+    read_answer cidr "$prompt" "$suggestion" || exit 1
+    cidr="${cidr:-$suggestion}"
+    if [[ ! "$cidr" =~ ^${octet}\.${octet}\.${octet}\.${octet}/(0|[1-9][0-9]?)$ ]]; then
+      warn "\"${cidr}\" isn't an IPv4 range like 10.1.0.0/24." >/dev/tty
+      continue
+    fi
+    len=${cidr#*/}
+    if [ "$len" -lt "$min_len" ] || [ "$len" -gt "$max_len" ]; then
+      warn "${cidr} is a /${len}; this subnet has to be between a /${min_len} and a /${max_len}." >/dev/tty
+      continue
+    fi
+    cidr="$(int_to_ipv4 $(($(ipv4_to_int "${cidr%/*}") & $(cidr_mask "$len"))))/${len}"
+    inside=0
+    for space in $spaces; do
+      if [[ "$space" != *:* ]] && [ "$len" -ge "${space#*/}" ] && cidr_overlap "$cidr" "$space"; then
+        inside=1
+      fi
+    done
+    if [ "$inside" -eq 0 ]; then
+      warn "${cidr} isn't inside the VNet's address space (${spaces// /, })." >/dev/tty
+      continue
+    fi
+    # shellcheck disable=SC2086
+    if clash=$(cidr_clash "$cidr" $taken $AKS_RESERVED_RANGES); then
+      warn "${cidr} overlaps ${clash}, which a subnet already uses or AKS reserves." >/dev/tty
+      continue
+    fi
+    echo "$cidr"
+    return 0
+  done
+}
+
+# offer_own_vnet <what to do instead>: for a VNet that can't be used, offers
+# one of Ekai's own; dies with the advice if the client says no.
+offer_own_vnet() {
+  ask_yes_no "Let Ekai create its own VNet instead?" y || die "$1"
+}
+
+# Where AKS and PostgreSQL go: the `network` setting. Sets the caller's local
+# azure_network_json (declared there): empty for a VNet of Ekai's own (the
+# default), or the setting for a VNet the client already has -- with two of
+# its subnets, or ranges for two new ones in it. 0 at any of its number
+# prompts goes back to a VNet of Ekai's own.
+ask_azure_network() {
+  local region="$1" vnets count choice vnet_json vnet_name vnet_id vnet_rg usage subnets n sub name free delegation prefix
+  local aks_id="" pg_id="" sub_id plugin_mode="" service_cidr dns_ip pod_cidr="" taken reserved
+  local new_subnets=0 spaces in_use aks_cidr="" pg_cidr="" usable
+  local own="let Ekai create its own VNet instead"
+  # The default node pools (3 system + 6 apps at most) plus upgrade surge come
+  # to 14 nodes: one address each with overlay, 31 with classic Azure CNI
+  # (30 pods per node plus the node).
+  local needed_classic=434 needed_overlay=14
+  azure_network_json=""
+  echo "" >/dev/tty
+  info "Ekai creates its own VNet (10.0.0.0/16) unless you'd rather use one you already have, e.g. one peered with your other networks. It needs two subnets there, one for AKS and one for PostgreSQL: two you already have, or two Ekai creates in it." >/dev/tty
+  ask_yes_no "Use a VNet you already have?" n || return 0
+
+  vnets=$(az network vnet list --subscription "$azure_subscription_id" -o json 2>/dev/null) ||
+    die "Couldn't list the VNets in subscription ${azure_subscription_id}."
+  vnets=$(jq --arg r "$region" '[.[] | select((.location | ascii_downcase | gsub(" "; "")) == ($r | ascii_downcase | gsub(" "; "")))]' <<<"$vnets")
+  count=$(jq 'length' <<<"$vnets")
+  if [ "$count" -eq 0 ]; then
+    warn "This subscription has no VNet in ${region}; the VNet has to be in the same subscription and region as the deployment." >/dev/tty
+    offer_own_vnet "Create the VNet first, then re-run install.sh."
+    return 0
+  fi
+  echo "VNets in ${region}:" >/dev/tty
+  jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name) (resource group \(.value.resourceGroup)): \(.value.addressSpace.addressPrefixes | join(", "))"' <<<"$vnets" >/dev/tty
+  echo "  0) ${own}" >/dev/tty
+  while :; do
+    choice=$(ask_number "VNet" "$count" "$own")
+    [ "$choice" -eq 0 ] && return 0
+    vnet_json=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$vnets")
+    vnet_name=$(jq -r '.name' <<<"$vnet_json")
+    reserved=""
+    for prefix in $(jq -r '.addressSpace.addressPrefixes[]' <<<"$vnet_json"); do
+      # shellcheck disable=SC2086
+      reserved=$(cidr_clash "$prefix" $AKS_RESERVED_RANGES) && break
+    done
+    if [ -n "$reserved" ]; then
+      warn "${vnet_name}'s address space overlaps ${reserved}, which AKS reserves, so AKS can't use it." >/dev/tty
+      continue
+    fi
+    break
+  done
+  vnet_id=$(jq -r '.id' <<<"$vnet_json")
+  vnet_rg=$(jq -r '.resourceGroup' <<<"$vnet_json")
+
+  # Both documents go to jq on stdin: a VNet with hundreds of subnets makes
+  # a usage list longer than one command-line argument may be.
+  # The VNet's usages API: az has no command for it.
+  usage=$(az rest --method get --url "https://management.azure.com${vnet_id}/usages?api-version=2024-05-01" \
+    --query value -o json 2>/dev/null || echo '[]')
+  subnets=$(printf '%s\n%s\n' "$vnet_json" "$usage" | jq -s '.[0] as $v | .[1] as $usage | [$v.subnets[]? | . as $s | {
+      id, name,
+      prefix: (.addressPrefix // .addressPrefixes[0]),
+      delegation: ([.delegations[]?.serviceName] | join(", ")),
+      free: ([$usage[] | select((.id | ascii_downcase) == ($s.id | ascii_downcase)) | .limit - .currentValue] | first)
+    }]')
+  n=$(jq 'length' <<<"$subnets")
+  if [ "$n" -gt 0 ]; then
+    echo "Subnets of ${vnet_name}:" >/dev/tty
+    jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name)  \(.value.prefix)  \(.value.free // "?") free\(if .value.delegation != "" then ", delegated to \(.value.delegation)" else "" end)"' <<<"$subnets" >/dev/tty
+  fi
+  # Creating the subnets needs a terraform-azurerm-ekai that has
+  # aks_subnet_cidr (a release from before it doesn't).
+  if ! grep -q 'aks_subnet_cidr' "${AZURE_DEPLOY_DIR}/examples/self-deploy/root/variables.tf" 2>/dev/null; then
+    if [ "$n" -lt 2 ]; then
+      warn "${vnet_name} has fewer than two subnets, and the downloaded terraform-azurerm-ekai can't create them." >/dev/tty
+      offer_own_vnet "Create an AKS subnet and a PostgreSQL subnet in ${vnet_name} first, then re-run install.sh."
+      return 0
+    fi
+  elif [ "$n" -lt 2 ]; then
+    info "${vnet_name} has fewer than two subnets, so Ekai creates its two there." >/dev/tty
+    new_subnets=1
+  else
+    echo "AKS and PostgreSQL subnets:" >/dev/tty
+    echo "  1) Two of the subnets above" >/dev/tty
+    echo "  2) Two new subnets in ${vnet_name}, created by Ekai (and deleted with it)" >/dev/tty
+    echo "  0) ${own}" >/dev/tty
+    choice=$(ask_number "Subnets" 2 "$own")
+    [ "$choice" -eq 0 ] && return 0
+    [ "$choice" -eq 2 ] && new_subnets=1
+  fi
+
+  if [ "$new_subnets" -eq 1 ]; then
+    spaces=$(jq -r '.addressSpace.addressPrefixes | join(" ")' <<<"$vnet_json")
+    in_use=$(jq -r '[.[].prefix] | join(" ")' <<<"$subnets")
+    info "Ranges for the two new subnets: inside ${vnet_name} (${spaces// /, }) and apart from its subnets. AKS's takes an address per node and, with classic Azure CNI, per pod (${needed_classic} for the default node pools, a /23); PostgreSQL's at least a /28." >/dev/tty
+    while :; do
+      aks_cidr=$(ask_subnet_range "Range for the AKS subnet" "$spaces" "$in_use" 16 28 22 23 24 25 26 27 28)
+      usable=$(((1 << (32 - ${aks_cidr#*/})) - 5))
+      plugin_mode=""
+      if [ "$usable" -lt "$needed_classic" ]; then
+        if [ "$usable" -lt "$needed_overlay" ]; then
+          warn "${aks_cidr} has ${usable} usable addresses; even with Azure CNI Overlay the cluster needs ${needed_overlay}." >/dev/tty
+          continue
+        fi
+        warn "${aks_cidr} has ${usable} usable addresses. With classic Azure CNI every pod takes one, so the default node pools need ${needed_classic}." >/dev/tty
+        if ! ask_yes_no "Use Azure CNI Overlay instead (pods get addresses outside your VNet, the subnet needs one per node)?" y; then
+          continue
+        fi
+        # Overlay uses these names as Kubernetes labels, which stop at 63.
+        if [ ${#vnet_name} -gt 63 ] || [ ${#vnet_rg} -gt 63 ]; then
+          warn "With Azure CNI Overlay the names of the VNet and its resource group have to be 63 characters or fewer." >/dev/tty
+          continue
+        fi
+        plugin_mode="overlay"
+      fi
+      break
+    done
+    pg_cidr=$(ask_subnet_range "Range for the PostgreSQL subnet" "$spaces" "$in_use $aks_cidr" 16 28 24 26 28)
+  fi
+
+  while [ "$new_subnets" -eq 0 ]; do
+    choice=$(ask_number "Subnet for AKS" "$n" "$own")
+    [ "$choice" -eq 0 ] && return 0
+    sub=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$subnets")
+    name=$(jq -r '.name' <<<"$sub")
+    delegation=$(jq -r '.delegation' <<<"$sub")
+    free=$(jq -r '.free // empty' <<<"$sub")
+    if [[ " ${AZURE_RESERVED_SUBNETS} " == *" ${name} "* ]]; then
+      warn "${name} is a name Azure keeps for its own appliances; AKS can't go in it." >/dev/tty
+      continue
+    fi
+    if [ -n "$delegation" ]; then
+      warn "${name} is delegated to ${delegation}; AKS needs a subnet without a delegation." >/dev/tty
+      continue
+    fi
+    plugin_mode=""
+    if [ -n "$free" ] && [ "$free" -lt "$needed_classic" ]; then
+      if [ "$free" -lt "$needed_overlay" ]; then
+        warn "${name} has ${free} free addresses; even with Azure CNI Overlay the cluster needs ${needed_overlay}." >/dev/tty
+        continue
+      fi
+      warn "${name} has ${free} free addresses. With classic Azure CNI every pod takes one, so the default node pools need ${needed_classic}." >/dev/tty
+      if ! ask_yes_no "Use Azure CNI Overlay instead (pods get addresses outside your VNet, the subnet needs one per node)?" y; then
+        continue
+      fi
+      # Overlay uses these names as Kubernetes labels, which stop at 63.
+      if [ ${#name} -gt 63 ] || [ ${#vnet_name} -gt 63 ] || [ ${#vnet_rg} -gt 63 ]; then
+        warn "With Azure CNI Overlay the names of the subnet, the VNet and its resource group have to be 63 characters or fewer." >/dev/tty
+        continue
+      fi
+      plugin_mode="overlay"
+    fi
+    aks_id=$(jq -r '.id' <<<"$sub")
+    break
+  done
+
+  while [ "$new_subnets" -eq 0 ]; do
+    choice=$(ask_number "Subnet for PostgreSQL" "$n" "$own")
+    [ "$choice" -eq 0 ] && return 0
+    sub=$(jq --argjson i "$((choice - 1))" '.[$i]' <<<"$subnets")
+    name=$(jq -r '.name' <<<"$sub")
+    prefix=$(jq -r '.prefix' <<<"$sub")
+    sub_id=$(jq -r '.id' <<<"$sub")
+    if [ "$sub_id" = "$aks_id" ]; then
+      warn "PostgreSQL needs its own subnet, not the AKS one." >/dev/tty
+      continue
+    fi
+    if [[ " ${AZURE_RESERVED_SUBNETS} " == *" ${name} "* ]]; then
+      warn "${name} is a name Azure keeps for its own appliances; PostgreSQL can't go in it." >/dev/tty
+      continue
+    fi
+    # Asked again each time: the client may have just delegated it.
+    delegation=$(az network vnet subnet show --ids "$sub_id" --query 'delegations[].serviceName' -o tsv 2>/dev/null | paste -sd, - || true)
+    if [ -n "$delegation" ] && [ "$delegation" != "Microsoft.DBforPostgreSQL/flexibleServers" ]; then
+      warn "${name} is delegated to ${delegation}. PostgreSQL needs a subnet of its own, delegated to Microsoft.DBforPostgreSQL/flexibleServers." >/dev/tty
+      continue
+    fi
+    if [ -z "$delegation" ]; then
+      warn "${name} isn't delegated. PostgreSQL needs a subnet delegated to it, which then can't hold anything else. To delegate this one, run this in another terminal and pick it again:" >/dev/tty
+      echo "    az network vnet subnet update --ids ${sub_id} --delegations Microsoft.DBforPostgreSQL/flexibleServers" >/dev/tty
+      continue
+    fi
+    if [ "${prefix#*/}" -gt 28 ]; then
+      warn "${name} is a /${prefix#*/}; PostgreSQL needs at least a /28." >/dev/tty
+      continue
+    fi
+    pg_id="$sub_id"
+    break
+  done
+
+  # The cluster's internal ranges can't overlap the VNet or the networks
+  # it's peered with (nor anything reached over VPN, which Azure can't show).
+  # Kubernetes' service range has to be smaller than a /12, and hold the DNS
+  # address (.10); overlay gives every node a /24 of the pod range, so that
+  # needs a /20 for the default 14 nodes.
+  taken=$(jq -r '[.addressSpace.addressPrefixes[], (.virtualNetworkPeerings[]?.remoteAddressSpace.addressPrefixes[]?)] | unique | join(" ")' <<<"$vnet_json")
+  info "The cluster gives its services addresses from a range of its own. It can't overlap ${vnet_name} (${taken// /, }), or any other network the cluster has to reach." >/dev/tty
+  service_cidr=$(ask_azure_cidr "Service range" "$taken" 13 28 10.1.0.0/16 172.20.0.0/16 192.168.0.0/16)
+  dns_ip=$(int_to_ipv4 $(($(ipv4_to_int "${service_cidr%/*}") + 10)))
+  if [ "$plugin_mode" = "overlay" ]; then
+    pod_cidr=$(ask_azure_cidr "Pod range" "$taken $service_cidr" 8 20 10.244.0.0/16 172.24.0.0/16 100.64.0.0/16)
+  fi
+
+  azure_network_json=$(jq -n --arg vnet "$vnet_id" --arg aks "$aks_id" --arg pg "$pg_id" --arg mode "$plugin_mode" \
+    --arg aks_cidr "$aks_cidr" --arg pg_cidr "$pg_cidr" \
+    --arg svc "$service_cidr" --arg dns "$dns_ip" --arg pod "$pod_cidr" '
+    {vnet_id: $vnet}
+    + (if $aks_cidr != "" then {aks_subnet_cidr: $aks_cidr, postgres_subnet_cidr: $pg_cidr}
+       else {aks_subnet_id: $aks, postgres_subnet_id: $pg} end)
+    + (if $mode == "" then {} else {plugin_mode: $mode, pod_cidr: $pod} end)
+    + {service_cidr: $svc, dns_service_ip: $dns}')
+  success "VNet ${vnet_name}${aks_cidr:+, new subnets ${aks_cidr} (AKS) and ${pg_cidr} (PostgreSQL)}${plugin_mode:+, Azure CNI Overlay}" >/dev/tty
+}
+
+# A path from the settings file, resolved the way terraform-azurerm-ekai
+# resolves it: absolute, under ~, or relative to the repo root.
+azure_settings_path() {
+  case "$1" in
+    "") ;;
+    /*) echo "$1" ;;
+    \~/*) echo "${HOME}/${1#\~/}" ;;
+    *) echo "${AZURE_DEPLOY_DIR}/$1" ;;
+  esac
+}
+
+# ── Azure: settings file (--config) ──────────────────────────────────────────
+# Quick setup asks the questions; a settings file already has the answers.
+# Prints quick or config.
+ask_azure_setup_mode() {
+  local choice
+  echo "" >/dev/tty
+  echo "${bold}How do you want to set up the deployment?${reset}" >/dev/tty
+  echo "  1) Quick setup — answer a few questions" >/dev/tty
+  echo "  2) Use a settings file you already have (the JSON in terraform-azurerm-ekai's env/<env>.tfvars.json)" >/dev/tty
+  printf "Choice [1]: " >/dev/tty
+  read_answer choice "Setup" ""
+  case "${choice:-1}" in
+    1) echo "quick" ;;
+    2) echo "config" ;;
+    *) die "Invalid choice: $choice" ;;
+  esac
+}
+
+# azure_config_check_json <file>: the file is readable JSON holding an object.
+# Before the download, so a typo in the path or the JSON fails fast.
+azure_config_check_json() {
+  local file="$1" err
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    die "Settings file ${file} doesn't exist or can't be read."
+  fi
+  if ! err=$(jq -e 'type == "object"' "$file" 2>&1 >/dev/null); then
+    [ -n "$err" ] && die "Settings file ${file} isn't valid JSON: ${err}"
+    die "Settings file ${file} has to hold one JSON object: { \"subscription_id\": ..., ... }"
+  fi
+}
+
+# azure_variable_types <variables.tf>: "<name> <kind> <element>" per variable,
+# from its type: kind is string, bool, number, array, object or any; element
+# is "string" for list(string)/set(string)/map(string), "-" otherwise.
+# Relies on terraform fmt's two-space indent for a variable's own attributes.
+azure_variable_types() {
+  awk '
+    /^variable "/ { n = $2; gsub(/"/, "", n); next }
+    n != "" && /^  type[ \t]*=/ {
+      t = $0; sub(/^  type[ \t]*=[ \t]*/, "", t); gsub(/[ \t]/, "", t)
+      kind = "any"; el = "-"
+      if (t == "string" || t == "bool" || t == "number") kind = t
+      else if (t ~ /^(list|set|tuple)\(/) kind = "array"
+      else if (t ~ /^(map|object)\(/) kind = "object"
+      if (t ~ /^(list|set|map)\(string\)$/) el = "string"
+      print n, kind, el
+      n = ""
+    }
+  ' "$1"
+}
+
+# azure_config_validate <file> <variables.tf>: the checks Terraform would
+# make on types, plus the required settings and placeholders, with errors
+# that name the setting. Terraform's own validations run in preflight.sh.
+azure_config_validate() {
+  local file="$1" vars_tf="$2" types required problems unknown line
+  # The variables without a default: the same rule as the Terraform repo's
+  # scripts/lib/config.sh (cfg_required).
+  required=$(awk '
+    /^variable "/ { n = $2; gsub(/"/, "", n); names[++c] = n; next }
+    /^[ \t]*default[ \t]*=/ { def[c] = 1 }
+    END { for (i = 1; i <= c; i++) if (!def[i]) print names[i] }
+  ' "$vars_tf" | jq -R . | jq -s .)
+  types=$(azure_variable_types "$vars_tf" | jq -R 'split(" ") | {key: .[0], value: {kind: .[1], el: .[2]}}' | jq -s from_entries)
+  problems=$(jq -r --argjson required "$required" --argjson types "$types" '
+    def kind: if type == "boolean" then "bool" elif type == "string" or type == "number" or type == "array" or type == "object" or type == "null" then type else "?" end;
+    def want($k): {string: "a string", bool: "true or false (no quotes)", number: "a number (no quotes)", array: "a list [ ... ]", object: "an object { ... }"}[$k];
+    . as $cfg
+    | ($required[] | select(($cfg[.] // null) == null) | "missing \"\(.)\", which has no default")
+    , ($types | to_entries[] | .key as $k | .value as $t | select($cfg | has($k)) | $cfg[$k] as $v
+        | if ($v | kind) == "null" or $t.kind == "any" then empty
+          elif ($v | kind) != $t.kind then "\"\($k)\" has to be \(want($t.kind)), not \($v | tojson)"
+          elif $t.el == "string" and ([$v[] | select(type != "string")] | length) > 0 then
+            "every value in \"\($k)\" has to be a string in quotes, e.g. \(if $t.kind == "array" then "[\"1\", \"2\", \"3\"]" else "{\"KEY\": \"value\"}" end)"
+          else empty end)
+    , (.env_name | strings | select(test("^[a-z0-9]{1,11}$") | not)
+        | "\"env_name\" has to be lowercase letters and digits, 11 at most (it names the state storage account ekaiterraform<env_name>), not \(tojson)")
+    , (.env_name | select(. == "customer") | "\"env_name\" can'"'"'t be \"customer\": that'"'"'s the name of the template")
+    , (if (.tls.source // "letsencrypt") == "letsencrypt" and ((.acme_email // "") == "") then
+        "missing \"acme_email\": Let'"'"'s Encrypt (tls.source \"letsencrypt\", the default) needs an email address" else empty end)
+    , ([paths(type == "string" and contains("REPLACE_ME"))] | map(map(tostring) | join(".")) | select(length > 0)
+        | "still a REPLACE_ME placeholder: \(join(", "))")
+  ' "$file")
+  if [ -n "$problems" ]; then
+    error "Settings file ${file} can't be used:"
+    while IFS= read -r line; do echo "  - ${line}" >&2; done <<<"$problems"
+    exit 1
+  fi
+  unknown=$(jq -r --argjson types "$types" 'keys[] | . as $k | select($types | has($k) | not)' "$file" | paste -sd, - | sed 's/,/, /g')
+  [ -z "$unknown" ] || warn "Settings Terraform doesn't know, ignored (typos?): ${unknown}"
+  return 0
+}
+
+# azure_install_settings <file> <env>: copies a checked settings file to
+# env/<env>.tfvars.json, mode 600, through a temp file so a half-written copy
+# never sits there. A different file already there is kept as .replaced.
+azure_install_settings() {
+  local src="$1" env="$2" dir="${AZURE_DEPLOY_DIR}/env" dest tmp
+  dest="${dir}/${env}.tfvars.json"
+  mkdir -p "$dir"
+  tmp=$(umask 077 && mktemp "${dir}/.${env}.tfvars.json.XXXXXX")
+  if ! jq . "$src" >"$tmp"; then
+    rm -f "$tmp"
+    die "Couldn't copy ${src} to ${dest}."
+  fi
+  chmod 600 "$tmp"
+  if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    info "${dest} already has these settings."
+    return 0
+  fi
+  if [ -f "$dest" ]; then
+    warn "${dest} already exists with other settings."
+    if ! ask_yes_no "Replace it with ${src}? (The old one is kept as ${dest}.replaced.)" y; then
+      rm -f "$tmp"
+      die "Kept ${dest}; nothing was changed."
+    fi
+    mv -f "$dest" "${dest}.replaced"
+  fi
+  # Terraform's scripts refuse to run with both formats for one env.
+  if [ -f "${dir}/${env}.tfvars" ]; then
+    mv -f "${dir}/${env}.tfvars" "${dir}/${env}.tfvars.replaced"
+    info "Moved the older ${dir}/${env}.tfvars to ${dir}/${env}.tfvars.replaced."
+  fi
+  mv -f "$tmp" "$dest"
+  success "${dest} written"
+}
+
+# azure_settings_add_token <env>: settings written by --preflight, or a
+# settings file, may lack the deploy token and the licensing portal settings
+# quick setup writes. Adds what's missing (values already there win), logging
+# in through the browser for the token if this run hasn't yet.
+azure_settings_add_token() {
+  local file="${AZURE_DEPLOY_DIR}/env/$1.tfvars.json" tmp token_output
+  [ -f "$file" ] || return 0
+  if [ -z "$(jq -r '.secret_value_overrides.EKAI_DEPLOY_TOKEN // empty' "$file")" ] && [ -z "$DEPLOY_TOKEN" ]; then
+    info "The settings have no Ekai deploy token yet: log in to get one."
+    token_output=$(get_token_via_browser)
+    DEPLOY_TOKEN=$(printf '%s' "$token_output" | head -1)
+    success "Deploy token received"
+  fi
+  tmp=$(umask 077 && mktemp "${file%/*}/.$1.tfvars.json.XXXXXX")
+  # The token goes to jq through the environment, not its command line.
+  if ! EKAI_TOKEN="$DEPLOY_TOKEN" jq --arg portal "$PORTAL_URL" '
+      (.secret_value_overrides // {}) as $o
+      | .secret_value_overrides = (
+        {EKAI_LICENSING_PORTAL_URL: $portal, SKIP_CLOUDWATCH: "true"}
+        + (if $o | has("EMAIL_PROVIDER") or has("SENDGRID_API_KEY") or has("AWS_SES_FROM_EMAIL")
+           then {} else {EMAIL_PROVIDER: "licensing"} end)
+        + $o
+        + (if ($o.EKAI_DEPLOY_TOKEN // "") == "" then {EKAI_DEPLOY_TOKEN: env.EKAI_TOKEN} else {} end))' "$file" >"$tmp"; then
+    rm -f "$tmp"
+    die "Couldn't add the deploy token to ${file}."
+  fi
+  chmod 600 "$tmp"
+  if cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" "$file"
+  fi
+}
+
+# Entra directory roles that may create app registrations, and (all but
+# Application Developer) reset the credential of one they don't own.
+ENTRA_APP_ROLES="9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3 158c047a-c907-4556-b7ef-446551a6b5f7 62e90394-69f5-4237-9190-012177145e10"
+ENTRA_APP_DEVELOPER="cf1c38e5-3621-4004-a7cb-879624dced7c"
+
+# azure_allows <permissions JSON> <action>: whether the permissions, as the
+# Microsoft.Authorization/permissions API lists them (one entry per role
+# assignment, wildcards in both lists), allow <action>.
+azure_allows() {
+  jq -e --arg a "$2" '
+    def pat: ascii_downcase | gsub("\\."; "\\.") | gsub("\\*"; ".*") | "^" + . + "$";
+    def hit($x): . as $p | $x | test($p | pat);
+    ($a | ascii_downcase) as $x
+    | any(.[]; any(.actions[]; hit($x)) and all(.notActions[]; hit($x) | not))' <<<"$1" >/dev/null
+}
+
+# check_azure_permissions <env>: what the az login that runs self-deploy.sh
+# needs and doesn't have -- the Azure counterpart of check_gcp_permissions,
+# for what preflight.sh doesn't check: rights on the subscription and the
+# resource group (effective ones, from groups too, not just direct role
+# assignments), resource provider registration, and creating the deployer's
+# app registration. Prints each gap with the command that closes it; returns
+# 1 if there is one.
+check_azure_permissions() {
+  local settings="${AZURE_DEPLOY_DIR}/env/$1.tfvars.json"
+  local sub rg env shared purge account me_type me_name me_id sub_scope rg_scope
+  local sub_perms rg_perms rg_exists ns providers registered sp_name app_id create_apps roles role
+  local missing=() fixes=() sub_wide=0 needs_owner=0 action what scope line
+  if [ ! -f "$settings" ]; then
+    warn "No ${settings} (an older settings format); skipping the permission check."
+    return 0
+  fi
+  sub=$(jq -r '.subscription_id' "$settings")
+  rg=$(jq -r '.resource_group_name' "$settings")
+  env=$(jq -r '.env_name' "$settings")
+  shared=$(jq -r '.shared_resource_group // false' "$settings")
+  purge=$(jq -r '.purge_vault_on_destroy // false' "$settings")
+  sub_scope="/subscriptions/${sub}"
+  rg_scope="${sub_scope}/resourceGroups/${rg}"
+
+  if ! account=$(az account show --subscription "$sub" --query '{type: user.type, name: user.name}' -o json 2>/dev/null); then
+    error "az isn't logged in to subscription ${sub}. Run: az login (then re-run)."
+    return 1
+  fi
+  me_type=$(jq -r '.type' <<<"$account")
+  me_name=$(jq -r '.name' <<<"$account")
+  if [ "$me_type" = "servicePrincipal" ]; then
+    me_id=$(az ad sp show --id "$me_name" --query id -o tsv 2>/dev/null || true)
+  else
+    me_id=$(az ad signed-in-user show --query id -o tsv 2>/dev/null || true)
+  fi
+  me_id="${me_id:-<your object ID>}"
+
+  # Rights in Azure RBAC. The resource group's list includes what's inherited
+  # from the subscription, and works before the group exists.
+  if sub_perms=$(az rest --method get --url "https://management.azure.com${sub_scope}/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" --query value -o json 2>/dev/null) &&
+    rg_perms=$(az rest --method get --url "https://management.azure.com${rg_scope}/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" --query value -o json 2>/dev/null); then
+    rg_exists=$(az group exists --name "$rg" --subscription "$sub" -o tsv 2>/dev/null || echo unknown)
+    # <scope> <action> <what it's for>
+    while IFS='|' read -r scope action what; do
+      [ -n "$action" ] || continue
+      if [ "$scope" = "sub" ]; then
+        azure_allows "$sub_perms" "$action" && continue
+        sub_wide=1
+      else
+        azure_allows "$rg_perms" "$action" && continue
+      fi
+      [[ "$action" == Microsoft.Authorization/* ]] || needs_owner=1
+      missing+=("${action} -- to ${what}")
+    done <<EOT
+$([ "$rg_exists" != "true" ] && echo "sub|Microsoft.Resources/subscriptions/resourceGroups/write|create resource group ${rg}")
+rg|Microsoft.Storage/storageAccounts/write|create the Terraform state storage account in ${rg}
+rg|Microsoft.Authorization/roleAssignments/write|give the deployer service principal its role on ${rg}
+$([ "$shared" = "true" ] && echo "rg|Microsoft.Authorization/roleDefinitions/write|create the deployer's custom role (shared_resource_group)")
+$([ "$purge" = "true" ] && echo "sub|Microsoft.Authorization/roleDefinitions/write|create the Key Vault purge role (purge_vault_on_destroy)")
+$([ "$purge" = "true" ] && echo "sub|Microsoft.Authorization/roleAssignments/write|give the deployer the Key Vault purge role (purge_vault_on_destroy)")
+EOT
+    if [ ${#missing[@]} -gt 0 ]; then
+      role="Owner"
+      [ "$needs_owner" -eq 0 ] && role="User Access Administrator"
+      scope="$rg_scope"
+      if [ "$sub_wide" -eq 1 ] || [ "$rg_exists" != "true" ]; then
+        scope="$sub_scope"
+      fi
+      fixes+=("Have an Owner of ${scope} give you ${role} there (PERMISSIONS.md, \"Bootstrapping identity\"):
+    az role assignment create --assignee-object-id ${me_id} --assignee-principal-type $([ "$me_type" = "servicePrincipal" ] && echo ServicePrincipal || echo User) --role \"${role}\" --scope ${scope}")
+    fi
+
+    # Resource providers self-deploy.sh registers, read from it so the list
+    # can't drift. Only an unregistered one needs the right to register it.
+    providers=$(sed -n '/^REQUIRED_PROVIDERS=(/,/^)/p' "${AZURE_DEPLOY_DIR}/scripts/self-deploy.sh" 2>/dev/null | grep -o '^ *Microsoft\.[A-Za-z]*' | tr -d ' ' || true)
+    if registered=$(az provider list --subscription "$sub" --query "[?registrationState=='Registered'].namespace" -o tsv 2>/dev/null); then
+      for ns in $providers; do
+        grep -qixF "$ns" <<<"$registered" && continue
+        azure_allows "$sub_perms" "${ns}/register/action" && continue
+        missing+=("${ns}/register/action -- ${ns} isn't registered in the subscription yet")
+        fixes+=("Have an Owner or Contributor of the subscription register ${ns}:
+    az provider register --namespace ${ns} --subscription ${sub}")
+      done
+    else
+      warn "Couldn't list the subscription's resource providers; skipping that check."
+    fi
+  else
+    warn "Couldn't read your Azure role assignments on ${sub}; skipping the role checks."
+  fi
+
+  # The deployer's app registration (az ad sp create-for-rbac), or resetting
+  # the credential of the one an earlier run created.
+  sp_name="ekai-terraform-${env}"
+  if [ "$me_type" = "servicePrincipal" ]; then
+    warn "Can't check from here whether ${me_name} may create app registrations: a service principal needs the Microsoft Graph application permission Application.ReadWrite.OwnedBy (or .All)."
+  elif ! app_id=$(az ad sp list --display-name "$sp_name" --query "[?displayName=='${sp_name}'] | [0].appId" -o tsv 2>/dev/null); then
+    warn "Couldn't look up ${sp_name} in Entra ID; skipping the app registration check."
+  else
+    roles=$(az rest --method get --url "https://graph.microsoft.com/v1.0/me/transitiveMemberOf/microsoft.graph.directoryRole?\$select=roleTemplateId" --query 'value[].roleTemplateId' -o tsv 2>/dev/null || true)
+    role=""
+    for line in $ENTRA_APP_ROLES; do grep -qixF "$line" <<<"$roles" && role="admin"; done
+    if [ -z "$app_id" ]; then
+      create_apps=$(az rest --method get --url "https://graph.microsoft.com/v1.0/policies/authorizationPolicy" --query 'defaultUserRolePermissions.allowedToCreateApps' -o tsv 2>/dev/null || true)
+      if [ "$create_apps" = "false" ] && [ -z "$role" ] && ! grep -qixF "$ENTRA_APP_DEVELOPER" <<<"$roles"; then
+        missing+=("creating app registrations -- self-deploy.sh creates ${sp_name}, and this tenant doesn't let users register applications")
+        fixes+=("Have an Entra ID admin give you the Application Developer role (Entra admin center > Roles and administrators), or allow users to register applications (User settings).")
+      elif [ -z "$create_apps" ] && [ -z "$role" ]; then
+        warn "Couldn't read whether this tenant lets users register applications. If it doesn't, creating ${sp_name} needs the Application Developer role."
+      fi
+    elif [ -z "$role" ] && ! az ad app owner list --id "$app_id" --query '[].id' -o tsv 2>/dev/null | grep -qixF "$me_id"; then
+      missing+=("resetting the credential of ${sp_name} -- an earlier run created it, and you aren't one of its owners")
+      fixes+=("Have one of its owners or an Application Administrator add you:
+    az ad app owner add --id ${app_id} --owner-object-id ${me_id}")
+    fi
+  fi
+
+  if [ ${#missing[@]} -gt 0 ]; then
+    error "Your Azure login (${me_name}) is missing what self-deploy.sh needs:"
+    for line in "${missing[@]}"; do echo "  ✗ ${line}" >&2; done
+    echo "To fix:" >&2
+    for line in "${fixes[@]}"; do echo "  - ${line}" >&2; done
+    return 1
+  fi
+  # Silent when nothing is missing: preflight already reported the login.
+  return 0
+}
+
+# deploy_azure_from_config <file>: --config, or quick setup's "settings file"
+# choice. The file stands in for every question deploy_azure asks.
+deploy_azure_from_config() {
+  local file="$1" env dns_zone
+  azure_config_check_json "$file"
+  download_cloud_repo azure "$AZURE_DEPLOY_DIR"
+  if [ ! -f "${AZURE_DEPLOY_DIR}/scripts/lib/config.sh" ]; then
+    die "${AZURE_DEPLOY_DIR} is an older copy of terraform-azurerm-ekai than this installer needs. Move it somewhere else (keep it if it holds an earlier deployment: settings in env/, credentials in .self-deploy/) and re-run to download a current one."
+  fi
+  azure_config_validate "$file" "${AZURE_DEPLOY_DIR}/examples/self-deploy/root/variables.tf"
+  success "Settings file ${file} looks right"
+  env=$(jq -r '.env_name' "$file")
+  dns_zone=$(jq -r '.dns_zone' "$file")
+  ask_next_step
+  azure_install_settings "$file" "$env"
+  deploy_azure_run "$env" "$dns_zone"
 }
 
 deploy_azure() {
@@ -1686,18 +2947,19 @@ deploy_azure() {
     warn "\"${azure_subscription_id}\" doesn't look like a subscription ID (expected a GUID, e.g. 00000000-0000-0000-0000-000000000000) — check for typos." >/dev/tty
     azure_subscription_id=""
   done
+  ask_next_step
 
   printf "Azure region [northeurope]: " >/dev/tty
   local azure_region
-  read -r azure_region </dev/tty
+  read_answer azure_region "Azure region" ""
   azure_region="${azure_region:-northeurope}"
 
   echo "" >/dev/tty
   warn "The environment name becomes part of every Azure resource this creates — it must be unique per deployment, lowercase letters/numbers only, and 11 characters or fewer. The tightest constraint is the Terraform state storage account, named \"ekaiterraform<env>\": Azure storage account names allow only lowercase letters and digits (no hyphens/underscores/uppercase) and cap at 24 chars total, and \"ekaiterraform\" alone is already 13 of those." >/dev/tty
-  local azure_env=""
+  local azure_env="" env_rg
   while [ -z "$azure_env" ]; do
     printf "Environment name: " >/dev/tty
-    read -r azure_env </dev/tty
+    read_answer azure_env "Environment name"
     if [ -z "$azure_env" ]; then
       printf "Environment name is required: " >/dev/tty
       azure_env=""
@@ -1710,90 +2972,149 @@ deploy_azure() {
     elif [[ ! "$azure_env" =~ ^[a-z0-9]+$ ]]; then
       printf "Environment name must be lowercase letters and numbers only (the state storage account name can't contain anything else): " >/dev/tty
       azure_env=""
-    elif az group show --name "ekai-saas-${azure_env}" --subscription "$azure_subscription_id" &>/dev/null; then
-      warn "A resource group named \"ekai-saas-${azure_env}\" already exists in this subscription -- Azure env names must be unique within it. If this is yours from a previous run, Ctrl-C and re-run install.sh to pick up the \"retry that deploy\" prompt instead; otherwise pick a different name." >/dev/tty
+    elif ! env_rg=$(azure_env_group "$azure_env"); then
+      die "Couldn't look for an earlier deploy of \"${azure_env}\" in subscription ${azure_subscription_id} — is az logged in to it?"
+    elif [ -n "$env_rg" ]; then
+      warn "Resource group \"${env_rg}\" already holds Ekai env \"${azure_env}\" from an earlier run. If it's yours, Ctrl-C and re-run install.sh to pick up the \"retry that deploy\" prompt instead; otherwise pick a different name." >/dev/tty
+      azure_env=""
+    elif [ "$(az storage account check-name --name "ekaiterraform${azure_env}" --subscription "$azure_subscription_id" --query nameAvailable -o tsv 2>/dev/null)" = "false" ]; then
+      warn "The Terraform state storage account name \"ekaiterraform${azure_env}\" is already taken outside this subscription (storage account names are unique across all of Azure), so the deploy would fail — pick a different name." >/dev/tty
       azure_env=""
     fi
   done
 
+  # Before the network questions: they offer only what this copy of
+  # terraform-azurerm-ekai supports.
+  download_cloud_repo azure "$AZURE_DEPLOY_DIR"
+
+  # The resource group and VNet questions only for those who want them: the
+  # default is a new resource group ekai-saas-<env> and a VNet of Ekai's own.
+  local azure_resource_group="" azure_shared_resource_group=false azure_network_json="" advanced=n
   echo "" >/dev/tty
-  info "dns_zone is the domain (or subdomain) you control DNS for — Ekai creates an Azure DNS zone under it, which you'll delegate to Azure's nameservers at your registrar afterward." >/dev/tty
-  local azure_dns_zone
-  ask_required azure_dns_zone "DNS zone (e.g. example.com)"
+  ask_yes_no "Advanced network options (your own resource group or VNet)?" n && advanced=y
+  ask_azure_resource_group "$azure_env" "$advanced"
+  if [ "$advanced" = y ]; then
+    ask_azure_network "$azure_region"
+  fi
 
   echo "" >/dev/tty
-  info "acme_email is used by cert-manager to register a Let's Encrypt ACME account and issue the wildcard TLS certificate for your domain — registration fails without a real address." >/dev/tty
-  local azure_acme_email
-  ask_required azure_acme_email "ACME email"
+  info "dns_zone is the domain (or subdomain) you control DNS for — Ekai creates an Azure DNS zone under it, which you'll delegate to Azure's nameservers at your registrar afterward." >/dev/tty
+  local azure_dns_zone=""
+  while :; do
+    ask_required azure_dns_zone "DNS zone (e.g. ekai.example.com)"
+    [[ "$azure_dns_zone" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] && break
+    warn "\"${azure_dns_zone}\" isn't a domain name — every app hostname (portal.<zone>, ...) and the TLS certificate are built on it." >/dev/tty
+    azure_dns_zone=""
+  done
+
+  local azure_tls_source="" azure_acme_email="" azure_tls_kv_id="" azure_tls_kv_cert=""
+  local azure_tls_cert_file="" azure_tls_key_file="" azure_tls_key_password=""
+  local azure_tls_pfx_file="" azure_tls_pfx_password=""
+  ask_azure_tls "$azure_dns_zone"
 
   local email_provider sendgrid_api_key sendgrid_from_email
   local ses_aws_region ses_access_key_id ses_secret_access_key ses_from_email
   ask_email_provider
 
-  if [ -d "$AZURE_DEPLOY_DIR" ]; then
-    warn "${AZURE_DEPLOY_DIR} already exists — reusing it as-is (no auto-update). Delete it first for a fresh checkout."
-  else
-    info "Downloading terraform-azurerm-ekai…"
-    local tarball
-    tarball=$(mktemp)
-    curl -fsSL "$AZURE_REPO_TARBALL_URL" -o "$tarball"
-    mkdir -p "$AZURE_DEPLOY_DIR"
-    tar -xzf "$tarball" --strip-components=1 -C "$AZURE_DEPLOY_DIR"
-    rm -f "$tarball"
-    success "Downloaded terraform-azurerm-ekai"
+  # The settings below are JSON with a `tls` setting, which a checkout from
+  # before both were supported can't read.
+  # A VNet or shared resource group answered above needs a checkout that
+  # knows those settings; an older one would quietly deploy without them.
+  local azure_settings_vars="${AZURE_DEPLOY_DIR}/examples/self-deploy/root/variables.tf"
+  if [ ! -f "${AZURE_DEPLOY_DIR}/scripts/lib/config.sh" ] ||
+    { { [ -n "$azure_network_json" ] || [ "$azure_shared_resource_group" = true ]; } &&
+      ! grep -q '^variable "shared_resource_group"' "$azure_settings_vars"; } ||
+    { [[ "$azure_network_json" == *aks_subnet_cidr* ]] && ! grep -q 'aks_subnet_cidr' "$azure_settings_vars"; }; then
+    die "${AZURE_DEPLOY_DIR} is an older copy of terraform-azurerm-ekai than this installer needs. Move it somewhere else (keep it if it holds an earlier deployment: settings in env/, credentials in .self-deploy/) and re-run to download a current one."
   fi
 
+  # Settings go in env/<env>.tfvars.json -- JSON, so jq escapes every value
+  # properly, and only what this deployment sets: everything else has a
+  # default in terraform-azurerm-ekai's variables. An env from an older
+  # installer run may still have env/<env>.tfvars (HCL) instead; whichever
+  # exists is the one to keep or overwrite, and the scripts refuse to run
+  # with both.
   local tfvars_dir="${AZURE_DEPLOY_DIR}/env"
-  local tfvars_file="${tfvars_dir}/${azure_env}.tfvars"
+  local settings_file="${tfvars_dir}/${azure_env}.tfvars.json"
+  local legacy_settings_file="${tfvars_dir}/${azure_env}.tfvars"
+  local existing_settings="$settings_file"
+  [ ! -f "$settings_file" ] && [ -f "$legacy_settings_file" ] && existing_settings="$legacy_settings_file"
 
-  check_tfvars_overwrite "$tfvars_file" deploy_azure_run "$azure_env" "$azure_dns_zone" || return
+  check_tfvars_overwrite "$existing_settings" deploy_azure_run "$azure_env" "$azure_dns_zone" || return
+  if [ -f "$legacy_settings_file" ]; then
+    mv "$legacy_settings_file" "${legacy_settings_file}.replaced"
+    info "Moved the older ${legacy_settings_file} to ${legacy_settings_file}.replaced."
+  fi
 
-  # Anchored, literal substitutions only — no \b word-boundary (BSD/macOS
-  # sed doesn't support it; it silently no-ops instead of erroring, which
-  # would leave every "customer" placeholder in place with no warning).
-  # Unlike AWS/GCP, several of these have no Terraform-side default at all
-  # (resource_group_name, cluster_name, log_analytics_workspace_name are all
-  # required variables -- see variables.tf) -- left un-substituted, every one
-  # of them would literally contain "customer" regardless of the env name
-  # just chosen, colliding with any other deployment in the same subscription.
-  sed \
-    -e "s/^subscription_id[[:space:]]*=[[:space:]]*\"00000000-0000-0000-0000-000000000000\"/subscription_id = \"${azure_subscription_id}\"/" \
-    -e "s/^region[[:space:]]*=[[:space:]]*\"northeurope\"/region          = \"${azure_region}\"/" \
-    -e "s/^env_name[[:space:]]*=[[:space:]]*\"customer\"/env_name = \"${azure_env}\"/" \
-    -e "s/^resource_group_name[[:space:]]*=[[:space:]]*\"ekai-saas-customer\"/resource_group_name = \"ekai-saas-${azure_env}\"/" \
-    -e "s/^cluster_name[[:space:]]*=[[:space:]]*\"ekai-saas-aks-customer\"/cluster_name    = \"ekai-saas-aks-${azure_env}\"/" \
-    -e "s/^log_analytics_workspace_name[[:space:]]*=[[:space:]]*\"ekaiaksworkspace-customer\"/log_analytics_workspace_name = \"ekaiaksworkspace-${azure_env}\"/" \
-    -e "s/^dns_zone[[:space:]]*=[[:space:]]*\"customer.ekai.ai\".*/dns_zone        = \"${azure_dns_zone}\"/" \
-    -e "s/^acme_email[[:space:]]*=[[:space:]]*\"REPLACE_ME\"/acme_email = \"${azure_acme_email}\"/" \
-    "${tfvars_dir}/customer.tfvars" > "$tfvars_file"
+  [ "$azure_tls_source" = "file" ] || remove_azure_tls_files "${tfvars_dir}/${azure_env}-tls"
 
-  {
-    echo ""
-    echo "# Added by install.sh — deploy token + licensing portal, same values"
-    echo "# written to .env for the local Docker path."
-    echo "secret_value_overrides = {"
-    echo "  EKAI_DEPLOY_TOKEN         = \"${token}\""
-    echo "  EKAI_LICENSING_PORTAL_URL = \"${PORTAL_URL}\""
-    # Azure isn't AWS -- same reason the GCP path sets this -- so the
-    # ai-core CloudWatch loader doesn't try (and fail) to init against a
-    # real AWS account this deployment has no relationship with.
-    echo "  SKIP_CLOUDWATCH           = \"true\""
-    echo "  EMAIL_PROVIDER            = \"${email_provider}\""
-    case "$email_provider" in
-      sendgrid)
-        echo "  SENDGRID_API_KEY          = \"${sendgrid_api_key}\""
-        echo "  SENDGRID_FROM_EMAIL       = \"${sendgrid_from_email}\""
-        ;;
-      ses)
-        echo "  SES_AWS_REGION            = \"${ses_aws_region}\""
-        echo "  AWS_ACCESS_KEY_ID         = \"${ses_access_key_id}\""
-        echo "  AWS_SECRET_ACCESS_KEY     = \"${ses_secret_access_key}\""
-        echo "  AWS_SES_FROM_EMAIL        = \"${ses_from_email}\""
-        ;;
-    esac
-    echo "}"
-  } >> "$tfvars_file"
-  success "${tfvars_file} written"
+  local tls_json
+  case "$azure_tls_source" in
+    letsencrypt)
+      tls_json='{"source": "letsencrypt"}'
+      ;;
+    key_vault)
+      tls_json=$(jq -n --arg id "$azure_tls_kv_id" --arg name "$azure_tls_kv_cert" \
+        '{source: "key_vault", key_vault_id: $id, key_vault_certificate_name: $name}')
+      ;;
+    file)
+      # Replaces the files an earlier file-certificate run of this env saved.
+      write_azure_tls_files "${tfvars_dir}/${azure_env}-tls" ||
+        die "Couldn't write the certificate files to ${tfvars_dir}/${azure_env}-tls/ — check the files you gave and re-run."
+      success "Certificate saved to ${tfvars_dir}/${azure_env}-tls/"
+      tls_json=$(jq -n --arg env "$azure_env" \
+        '{source: "file", cert_file: "env/\($env)-tls/fullchain.pem", key_file: "env/\($env)-tls/privkey.pem"}')
+      ;;
+  esac
+
+  # Deploy token + licensing portal, same values written to .env for the
+  # local Docker path. SKIP_CLOUDWATCH: Azure isn't AWS -- same reason the
+  # GCP path sets it -- so the ai-core CloudWatch loader doesn't try (and
+  # fail) to init against a real AWS account this deployment has no
+  # relationship with. Secrets go to jq through the environment, not its
+  # command line, which other users on the machine can read (ps).
+  local overrides
+  overrides=$(EKAI_TOKEN="$token" jq -n --arg portal "$PORTAL_URL" --arg provider "$email_provider" \
+    '(if env.EKAI_TOKEN == "" then {} else {EKAI_DEPLOY_TOKEN: env.EKAI_TOKEN} end)
+     + {EKAI_LICENSING_PORTAL_URL: $portal, SKIP_CLOUDWATCH: "true", EMAIL_PROVIDER: $provider}')
+  case "$email_provider" in
+    sendgrid)
+      overrides=$(SENDGRID_KEY="$sendgrid_api_key" jq --arg from "$sendgrid_from_email" \
+        '. + {SENDGRID_API_KEY: env.SENDGRID_KEY, SENDGRID_FROM_EMAIL: $from}' <<<"$overrides")
+      ;;
+    ses)
+      overrides=$(SES_SECRET="$ses_secret_access_key" jq --arg region "$ses_aws_region" --arg key_id "$ses_access_key_id" --arg from "$ses_from_email" \
+        '. + {SES_AWS_REGION: $region, AWS_ACCESS_KEY_ID: $key_id, AWS_SECRET_ACCESS_KEY: env.SES_SECRET, AWS_SES_FROM_EMAIL: $from}' <<<"$overrides")
+      ;;
+  esac
+
+  (
+    umask 077
+    OVERRIDES="$overrides" jq -n \
+      --arg subscription_id "$azure_subscription_id" \
+      --arg region "$azure_region" \
+      --arg env_name "$azure_env" \
+      --arg resource_group "$azure_resource_group" \
+      --argjson shared "$azure_shared_resource_group" \
+      --argjson network "${azure_network_json:-null}" \
+      --arg dns_zone "$azure_dns_zone" \
+      --arg acme_email "$azure_acme_email" \
+      --argjson tls "$tls_json" \
+      '{
+        subscription_id: $subscription_id,
+        region: $region,
+        env_name: $env_name,
+        resource_group_name: $resource_group,
+        dns_zone: $dns_zone,
+        tls: $tls
+      }
+      + (if $shared then {shared_resource_group: true} else {} end)
+      + (if $network == null then {} else {network: $network} end)
+      + (if $acme_email == "" then {} else {acme_email: $acme_email} end)
+      + {secret_value_overrides: (env.OVERRIDES | fromjson)}' >"$settings_file"
+  )
+  chmod 600 "$settings_file"
+  success "${settings_file} written"
 
   deploy_azure_run "$azure_env" "$azure_dns_zone"
 }
@@ -1802,11 +3123,19 @@ deploy_azure_run() {
   local azure_env="$1"
   local azure_dns_zone="$2"
 
+  preflight_gate "$AZURE_DEPLOY_DIR" "$azure_env" check_azure_permissions
+  azure_settings_add_token "$azure_env"
+
   echo ""
   info "Ready to deploy to Azure (env=${azure_env})."
   info "This runs terraform-azurerm-ekai/scripts/self-deploy.sh, which will:"
+  local settings_file="${AZURE_DEPLOY_DIR}/env/${azure_env}.tfvars.json" deployer_role="Owner, scoped to one resource group"
+  if [ -f "$settings_file" ] && [ "$(jq -r '.shared_resource_group // false' "$settings_file")" = "true" ]; then
+    deployer_role="limited to the resource types Ekai creates, in your shared resource group"
+  fi
+  echo "  - check your settings (and your own TLS certificate and VNet, if you gave them)"
   echo "  - register required Azure resource providers"
-  echo "  - create a scoped deployer Service Principal (Owner, scoped to one resource group)"
+  echo "  - create a scoped deployer Service Principal (${deployer_role})"
   echo "  - run 2 terraform applies (creates real, billable Azure resources)"
   # --skip-dns-wait: Azure's wildcard cert issuance is async (DNS-01 via
   # cert-manager against the zone self-deploy.sh just created, not a
@@ -1817,9 +3146,23 @@ deploy_azure_run() {
   #
   # >/dev/tty: self-deploy.sh has no tty redirects of its own -- same reason
   # as the AWS path's call below.
-  ( cd "$AZURE_DEPLOY_DIR" && ./scripts/self-deploy.sh --skip-dns-wait "$azure_env" ) >/dev/tty
+  ( cd "$AZURE_DEPLOY_DIR" && EKAI_PREFLIGHT_DONE="$PREFLIGHT_DONE_ENV" ./scripts/self-deploy.sh --skip-dns-wait "$azure_env" ) >/dev/tty
 
-  report_aws_azure_style_result "$AZURE_DEPLOY_DIR" "$azure_env" "$azure_dns_zone" "dns_zone_name_servers" "1"
+  report_aws_azure_style_result "$AZURE_DEPLOY_DIR" "$azure_env" "$azure_dns_zone" "dns_zone_name_servers" "1" || return 1
+
+  # Nothing renews a certificate given as files. Asked of the settings, not
+  # of whatever certificate files happen to be on disk.
+  local cert_file="" key_file=""
+  if [ -f "$settings_file" ] && [ "$(jq -r '.tls.source // empty' "$settings_file")" = "file" ]; then
+    cert_file=$(azure_settings_path "$(jq -r '.tls.cert_file // empty' "$settings_file")")
+    key_file=$(azure_settings_path "$(jq -r '.tls.key_file // empty' "$settings_file")")
+  fi
+  if [ -n "$cert_file" ] && [ -f "$cert_file" ]; then
+    echo "  ${bold}Your TLS certificate${reset} expires $(openssl x509 -in "$cert_file" -noout -enddate | cut -d= -f2). Before then,"
+    echo "  replace ${cert_file} and ${key_file} with the renewed"
+    echo "  certificate and key, and re-run install.sh, choosing retry for env '${azure_env}'."
+    echo ""
+  fi
 }
 
 deploy_cloud() {
@@ -1859,6 +3202,16 @@ main() {
   echo "────────────────────"
   echo ""
 
+  # A settings file answers every question: straight to the Azure deploy.
+  if [ -n "$CONFIG_FILE" ]; then
+    if check_cloud_cli azure && check_azure_prereqs; then
+      deploy_azure_from_config "$CONFIG_FILE"
+      return
+    fi
+    echo ""
+    die "One or more Azure prerequisites are missing. Fix the issues above and re-run."
+  fi
+
   # Check for leftover artifacts from a previous GCP deploy run before asking
   # anything else — resuming skips straight past the docker/cloud choice and
   # every prompt in deploy_gcp, since all of that is already answered in the
@@ -1867,12 +3220,12 @@ main() {
   # logs and knows better than any local-file heuristic could.
   local partial_env
   partial_env=$(detect_partial_deploy "$GCP_DEPLOY_DIR" "-deployer-key.json")
-  if [ -n "$partial_env" ]; then
+  if [ -n "$partial_env" ] && [ "$PREFLIGHT_ONLY" -eq 0 ]; then
     echo "" >/dev/tty
     warn "Found previous run artifacts for GCP env '${partial_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
     local resume_choice
-    read -r resume_choice </dev/tty
+    read_answer resume_choice "Retry that deploy?" n
     case "$resume_choice" in
       y|Y|yes|Yes)
         check_gcp_requirements
@@ -1900,12 +3253,12 @@ main() {
   # still provider-specific.
   local partial_aws_env
   partial_aws_env=$(detect_partial_deploy "$AWS_DEPLOY_DIR" "-generated-secrets.txt")
-  if [ -n "$partial_aws_env" ]; then
+  if [ -n "$partial_aws_env" ] && [ "$PREFLIGHT_ONLY" -eq 0 ]; then
     echo "" >/dev/tty
     warn "Found previous run artifacts for AWS env '${partial_aws_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
     local aws_resume_choice
-    read -r aws_resume_choice </dev/tty
+    read_answer aws_resume_choice "Retry that deploy?" n
     case "$aws_resume_choice" in
       y|Y|yes|Yes)
         if check_aws_prereqs; then
@@ -1933,19 +3286,25 @@ main() {
   # detect_partial_deploy's AWS-shaped call works unchanged here too.
   local partial_azure_env
   partial_azure_env=$(detect_partial_deploy "$AZURE_DEPLOY_DIR" "-generated-secrets.txt")
-  if [ -n "$partial_azure_env" ]; then
+  if [ -n "$partial_azure_env" ] && [ "$PREFLIGHT_ONLY" -eq 0 ]; then
     echo "" >/dev/tty
     warn "Found previous run artifacts for Azure env '${partial_azure_env}'." >/dev/tty
     printf "Retry that deploy instead of starting a new one? [y/N] " >/dev/tty
     local azure_resume_choice
-    read -r azure_resume_choice </dev/tty
+    read_answer azure_resume_choice "Retry that deploy?" n
     case "$azure_resume_choice" in
       y|Y|yes|Yes)
         if check_azure_prereqs; then
           local tfvars_dir="${AZURE_DEPLOY_DIR}/env"
-          local tfvars_file="${tfvars_dir}/${partial_azure_env}.tfvars"
           local resume_dns_zone
-          resume_dns_zone=$(grep -E '^dns_zone[[:space:]]*=' "$tfvars_file" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
+          if [ -f "${tfvars_dir}/${partial_azure_env}.tfvars.json" ]; then
+            resume_dns_zone=$(jq -r '.dns_zone // empty' "${tfvars_dir}/${partial_azure_env}.tfvars.json" || true)
+          else
+            resume_dns_zone=$(grep -E '^dns_zone[[:space:]]*=' "${tfvars_dir}/${partial_azure_env}.tfvars" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
+          fi
+          # The earlier run only got past self-deploy.sh's preflight if it
+          # passed, so a retry doesn't run it again.
+          PREFLIGHT_DONE_ENV="$partial_azure_env"
           deploy_azure_run "$partial_azure_env" "$resume_dns_zone"
           return
         else
@@ -1961,8 +3320,9 @@ main() {
   local deploy_type
   deploy_type=$(ask_deployment_type)
 
-  local token_output token user_email
+  local token_output token="" user_email
   if [ "$deploy_type" = "local" ]; then
+    [ "$PREFLIGHT_ONLY" -eq 0 ] || die "--preflight checks a cloud deployment; there's nothing to check for a local one."
     local is_rerun=0
     if local_install_exists; then
       warn "A local Ekai deployment already exists on this machine."
@@ -1983,13 +3343,26 @@ main() {
     success "Deploy token received"
     deploy_local "$token" "$user_email" "$is_rerun"
   else
-    token_output=$(get_token_via_browser)
-    token=$(printf '%s' "$token_output" | head -1)
-    user_email=$(printf '%s' "$token_output" | tail -1)
-    success "Deploy token received"
+    # --preflight needs no token for Azure, whose settings get it at deploy
+    # time (azure_settings_add_token); the AWS and GCP settings need it.
+    local provider=""
+    if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
+      provider=$(ask_cloud_provider) || exit 1
+    fi
+    if [ "$provider" != "azure" ]; then
+      token_output=$(get_token_via_browser)
+      token=$(printf '%s' "$token_output" | head -1)
+      user_email=$(printf '%s' "$token_output" | tail -1)
+      DEPLOY_TOKEN="$token"
+      success "Deploy token received"
+    fi
 
-    local provider
-    provider=$(ask_cloud_provider)
+    if [ -z "$provider" ]; then
+      provider=$(ask_cloud_provider) || exit 1
+    fi
+    if [ "$PREFLIGHT_ONLY" -eq 1 ] && [ "$provider" = "other" ]; then
+      die "--preflight checks an AWS, Azure or GCP deployment."
+    fi
 
     if [ "$provider" = "other" ]; then
       deploy_cloud "$token" "other"
@@ -2012,7 +3385,15 @@ main() {
       fi
     elif [ "$provider" = "azure" ]; then
       if check_cloud_cli "$provider" && check_azure_prereqs; then
-        deploy_azure "$token"
+        local setup_mode config_file
+        setup_mode=$(ask_azure_setup_mode) || exit 1
+        if [ "$setup_mode" = "config" ]; then
+          printf "Settings file: " >/dev/tty
+          read_answer config_file "Settings file"
+          deploy_azure_from_config "$config_file"
+        else
+          deploy_azure "$token"
+        fi
       else
         echo ""
         die "One or more Azure prerequisites are missing. Fix the issues above and re-run."
